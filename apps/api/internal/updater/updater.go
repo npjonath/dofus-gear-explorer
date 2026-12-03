@@ -55,7 +55,9 @@ type Progress struct {
 }
 
 type Status struct {
-	State string `json:"state"`
+	State         string `json:"state"`
+	Channel       string `json:"channel,omitempty"`
+	TargetChannel string `json:"targetChannel,omitempty"`
 	// Ready is true once a release has been imported and can be served.
 	Ready             bool      `json:"ready"`
 	InstalledVersion  string    `json:"installedVersion"`
@@ -74,37 +76,56 @@ type Status struct {
 const LocalVersionPrefix = "local-"
 
 var ErrBusy = errors.New("an update is already running")
+var ErrChannel = errors.New("unknown or unavailable data channel")
+
+const (
+	Stable = "stable"
+	Beta   = "beta"
+)
+
+type source struct {
+	channel string
+	store   *store.Store
+	client  *release.Client
+	dir     string
+}
 
 type Updater struct {
-	store  *store.Store
-	client *release.Client
+	stable *source
+	active *source
+	beta   *source
 	opts   Options
 	log    *slog.Logger
 	// onLoaded receives the dataset after every successful import.
-	onLoaded func(*game.Dataset)
+	onLoaded func(*game.Dataset, *store.Store, string)
 
-	mu                sync.Mutex
-	state             string
-	progress          *Progress
-	lastError         string
-	latestPublishedAt string
+	mu            sync.Mutex
+	state         string
+	progress      *Progress
+	lastError     string
+	targetChannel string
+	ctx           context.Context
+	cancel        context.CancelFunc
+	jobs          sync.WaitGroup
 	// langImportFailed is the release whose language import failed in this
 	// process; it is not tried again, so the release checks keep running.
 	langImportFailed string
 }
 
-func New(st *store.Store, client *release.Client, opts Options, log *slog.Logger, onLoaded func(*game.Dataset)) *Updater {
+func New(st *store.Store, client *release.Client, opts Options, log *slog.Logger, onLoaded func(*game.Dataset, *store.Store, string)) *Updater {
 	if opts.ImageSize != 64 {
 		opts.ImageSize = 128
 	}
 	if opts.CheckInterval <= 0 {
 		opts.CheckInterval = 6 * time.Hour
 	}
-	return &Updater{store: st, client: client, opts: opts, log: log, onLoaded: onLoaded, state: StateIdle}
+	base := &source{store: st, client: client, dir: opts.DataDir}
+	if client != nil && client.Repo == release.DefaultRepo {
+		base.channel = Stable
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Updater{stable: base, active: base, opts: opts, log: log, onLoaded: onLoaded, state: StateIdle, ctx: ctx, cancel: cancel}
 }
-
-// ImagesDir is where item icons are extracted.
-func (u *Updater) ImagesDir() string { return filepath.Join(u.opts.DataDir, "images", "items") }
 
 // FightAssetsDirs lists the local combat cache, followed by a read-only fallback if configured.
 func (u *Updater) FightAssetsDirs() []string {
@@ -115,11 +136,6 @@ func (u *Updater) FightAssetsDirs() []string {
 	return []string{primary}
 }
 
-// SpellImagesDir and BreedImagesDir hold the spell icons and the class
-// portraits the fight simulator shows.
-func (u *Updater) SpellImagesDir() string { return filepath.Join(u.opts.DataDir, "images", "spells") }
-func (u *Updater) BreedImagesDir() string { return filepath.Join(u.opts.DataDir, "images", "breeds") }
-
 // The archives of a release the fight simulator's images come from.
 const (
 	spellImagesArchive = "spell_images_96.tar.gz"
@@ -128,11 +144,7 @@ const (
 
 // extractFightImages unpacks the spell icons and class portraits found in a
 // directory. Missing archives are not an error: the app shows initials.
-func (u *Updater) extractFightImages(dir string) error {
-	ds, err := u.store.Load(context.Background())
-	if err != nil || ds == nil {
-		return err
-	}
+func (u *Updater) extractFightImages(src *source, dir string, ds *game.Dataset) error {
 	spells, breeds := map[int]bool{}, map[int]bool{}
 	for _, sp := range ds.Spells {
 		if sp.IconID > 0 {
@@ -147,8 +159,8 @@ func (u *Updater) extractFightImages(dir string) error {
 		archive, dest, prefix string
 		wanted                map[int]bool
 	}{
-		{spellImagesArchive, u.SpellImagesDir(), "sort_", spells},
-		{breedImagesArchive, u.BreedImagesDir(), "Head_", breeds},
+		{spellImagesArchive, filepath.Join(src.dir, "images", "spells"), "sort_", spells},
+		{breedImagesArchive, filepath.Join(src.dir, "images", "breeds"), "Head_", breeds},
 	} {
 		archive := filepath.Join(dir, job.archive)
 		if _, statErr := os.Stat(archive); statErr != nil {
@@ -164,34 +176,47 @@ func (u *Updater) extractFightImages(dir string) error {
 }
 
 func (u *Updater) Status() Status {
-	u.mu.Lock()
-	st := Status{
-		State:             u.state,
-		Progress:          u.progress,
-		Error:             u.lastError,
-		AutoUpdate:        u.opts.AutoUpdate,
-		LatestPublishedAt: u.latestPublishedAt,
-	}
-	u.mu.Unlock()
-
-	st.InstalledVersion, _ = u.store.Meta(store.MetaDataVersion)
-	st.ImportedAt, _ = u.store.Meta(store.MetaImportedAt)
-	st.LatestVersion, _ = u.store.Meta(store.MetaLatestVersion)
-	st.LastCheckedAt, _ = u.store.Meta(store.MetaLastCheckedAt)
-	st.Ready = st.InstalledVersion != ""
-	st.UpdateAvailable = st.LatestVersion != "" && st.LatestVersion != st.InstalledVersion
+	st, _ := u.status()
 	return st
 }
 
-func (u *Updater) begin(state string) error {
+func (u *Updater) status() (Status, *source) {
+	u.mu.Lock()
+	st := Status{
+		State:         u.state,
+		Progress:      u.progress,
+		Error:         u.lastError,
+		AutoUpdate:    u.opts.AutoUpdate,
+		Channel:       u.active.channel,
+		TargetChannel: u.targetChannel,
+	}
+	src := u.active
+	u.mu.Unlock()
+
+	st.InstalledVersion, _ = src.store.Meta(store.MetaDataVersion)
+	st.ImportedAt, _ = src.store.Meta(store.MetaImportedAt)
+	st.LatestVersion, _ = src.store.Meta(store.MetaLatestVersion)
+	st.LatestPublishedAt, _ = src.store.Meta(store.MetaLatestPublishedAt)
+	st.LastCheckedAt, _ = src.store.Meta(store.MetaLastCheckedAt)
+	st.Ready = st.InstalledVersion != ""
+	st.UpdateAvailable = st.LatestVersion != "" && st.LatestVersion != st.InstalledVersion
+	return st, src
+}
+
+func (u *Updater) begin(state, target string, expected *source) (*source, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.state != StateIdle {
-		return ErrBusy
+	if err := u.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if u.state != StateIdle || expected != nil && u.active != expected {
+		return nil, ErrBusy
 	}
 	u.state = state
 	u.lastError = ""
-	return nil
+	u.targetChannel = target
+	u.jobs.Add(1)
+	return u.active, nil
 }
 
 func (u *Updater) end(err error) {
@@ -201,7 +226,10 @@ func (u *Updater) end(err error) {
 	u.progress = nil
 	if err != nil {
 		u.lastError = err.Error()
+	} else {
+		u.targetChannel = ""
 	}
+	u.jobs.Done()
 }
 
 func (u *Updater) setProgress(step string, percent int, target string) {
@@ -212,37 +240,46 @@ func (u *Updater) setProgress(step string, percent int, target string) {
 
 // Check asks GitHub for the latest release and records it.
 func (u *Updater) Check(ctx context.Context) (Status, error) {
-	if err := u.begin(StateChecking); err != nil {
+	return u.check(ctx, nil)
+}
+
+func (u *Updater) check(ctx context.Context, expected *source) (Status, error) {
+	src, err := u.begin(StateChecking, "", expected)
+	if err != nil {
 		return u.Status(), err
 	}
-	rel, err := u.client.Latest(ctx)
+	rel, err := src.client.Latest(ctx)
 	if err == nil {
-		err = u.recordLatest(rel)
+		err = recordLatest(src, rel)
 	}
-	// A check that cannot reach GitHub is not a failed update: the installed
-	// data keeps working offline, so the error goes to the caller only.
+	// The installed data keeps working offline. Only the caller gets the check error.
 	u.end(nil)
 	return u.Status(), err
 }
 
-func (u *Updater) recordLatest(rel *release.Release) error {
-	u.mu.Lock()
-	u.latestPublishedAt = rel.PublishedAt.UTC().Format(time.RFC3339)
-	u.mu.Unlock()
-	if err := u.store.SetMeta(store.MetaLatestVersion, rel.Tag); err != nil {
+func recordLatest(src *source, rel *release.Release) error {
+	if err := src.store.SetMeta(store.MetaLatestVersion, rel.Tag); err != nil {
 		return err
 	}
-	return u.store.SetMeta(store.MetaLastCheckedAt, time.Now().UTC().Format(time.RFC3339))
+	if err := src.store.SetMeta(store.MetaLatestPublishedAt, rel.PublishedAt.UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	return src.store.SetMeta(store.MetaLastCheckedAt, time.Now().UTC().Format(time.RFC3339))
 }
 
 // StartUpdate imports a release in the background. An empty tag means the
 // latest release. Progress is reported through Status.
 func (u *Updater) StartUpdate(tag string) error {
-	if err := u.begin(StateUpdating); err != nil {
+	return u.startUpdate(tag, nil)
+}
+
+func (u *Updater) startUpdate(tag string, expected *source) error {
+	src, err := u.begin(StateUpdating, "", expected)
+	if err != nil {
 		return err
 	}
 	go func() {
-		err := u.update(context.Background(), tag)
+		err := u.update(u.ctx, src, tag)
 		if err != nil {
 			u.log.Error("data update failed", "error", err)
 		}
@@ -253,31 +290,32 @@ func (u *Updater) StartUpdate(tag string) error {
 
 // Update imports a release and waits for it to finish.
 func (u *Updater) Update(ctx context.Context, tag string) error {
-	if err := u.begin(StateUpdating); err != nil {
+	src, err := u.begin(StateUpdating, "", nil)
+	if err != nil {
 		return err
 	}
-	err := u.update(ctx, tag)
+	err = u.update(ctx, src, tag)
 	u.end(err)
 	return err
 }
 
-func (u *Updater) update(ctx context.Context, tag string) error {
+func (u *Updater) update(ctx context.Context, src *source, tag string) error {
 	var rel *release.Release
 	var err error
 	if tag == "" {
-		rel, err = u.client.Latest(ctx)
+		rel, err = src.client.Latest(ctx)
 		if err == nil {
-			err = u.recordLatest(rel)
+			err = recordLatest(src, rel)
 		}
 	} else {
-		rel, err = u.client.ByTag(ctx, tag)
+		rel, err = src.client.ByTag(ctx, tag)
 	}
 	if err != nil {
 		return fmt.Errorf("find release: %w", err)
 	}
 	u.log.Info("importing game data", "version", rel.Tag)
 
-	cacheDir := filepath.Join(u.opts.DataDir, "cache", rel.Tag)
+	cacheDir := filepath.Join(src.dir, "cache", rel.Tag)
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return err
 	}
@@ -300,7 +338,7 @@ func (u *Updater) update(ctx context.Context, tag string) error {
 	var doneBytes int64
 	for _, asset := range assets {
 		base := doneBytes
-		err := u.client.Download(ctx, asset, filepath.Join(cacheDir, asset.Name), func(written int64) {
+		err := src.client.Download(ctx, asset, filepath.Join(cacheDir, asset.Name), func(written int64) {
 			u.setProgress(StepDownload, percent(base+written, totalBytes), rel.Tag)
 		})
 		if err != nil {
@@ -309,16 +347,19 @@ func (u *Updater) update(ctx context.Context, tag string) error {
 		doneBytes += asset.Size
 	}
 
-	if err := u.importDir(ctx, cacheDir, rel.Tag); err != nil {
+	ds, err := u.parseDir(cacheDir, rel.Tag)
+	if err != nil {
 		return err
 	}
-
-	if err := u.downloadIcons(ctx, rel, cacheDir); err != nil {
+	if err := u.downloadIcons(ctx, src, rel, cacheDir, ds); err != nil {
+		return err
+	}
+	if err := u.commit(ctx, src, ds); err != nil {
 		return err
 	}
 
 	if !u.opts.KeepCache {
-		_ = os.RemoveAll(filepath.Join(u.opts.DataDir, "cache"))
+		_ = os.RemoveAll(filepath.Join(src.dir, "cache"))
 	}
 	u.log.Info("game data imported", "version", rel.Tag)
 	return nil
@@ -328,76 +369,90 @@ func (u *Updater) update(ctx context.Context, tag string) error {
 // the output of a local doduda run. Icons are taken from an
 // items_images_<size>.tar.gz archive in the same directory when there is one.
 func (u *Updater) ImportLocal(ctx context.Context, dir, version string) error {
-	if err := u.begin(StateUpdating); err != nil {
+	src, err := u.begin(StateUpdating, "", nil)
+	if err != nil {
 		return err
 	}
-	err := u.importDir(ctx, dir, version)
-	if err == nil {
-		for _, size := range []int{u.opts.ImageSize, 128, 64} {
-			archive := filepath.Join(dir, fmt.Sprintf("items_images_%d.tar.gz", size))
-			if _, statErr := os.Stat(archive); statErr == nil {
-				err = u.extractIcons(archive, version, size)
-				break
-			}
-		}
-	}
-	if err == nil {
-		err = u.extractFightImages(dir)
-	}
+	err = u.importLocal(ctx, src, dir, version)
 	u.end(err)
 	return err
 }
 
-func (u *Updater) importDir(ctx context.Context, dir, version string) error {
+func (u *Updater) importLocal(ctx context.Context, src *source, dir, version string) error {
+	ds, err := u.parseDir(dir, version)
+	if err != nil {
+		return err
+	}
+	for _, size := range []int{u.opts.ImageSize, 128, 64} {
+		archive := filepath.Join(dir, fmt.Sprintf("items_images_%d.tar.gz", size))
+		if _, statErr := os.Stat(archive); statErr == nil {
+			if err := u.extractIcons(src, archive, ds, size); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	if err := u.extractFightImages(src, dir, ds); err != nil {
+		return err
+	}
+	return u.commit(ctx, src, ds)
+}
+
+func (u *Updater) parseDir(dir, version string) (*game.Dataset, error) {
 	u.setProgress(StepParse, 0, version)
 	ds, err := rawdata.Parse(dir, version, u.opts.Langs)
 	if err != nil {
-		return fmt.Errorf("parse release: %w", err)
+		return nil, fmt.Errorf("parse release: %w", err)
 	}
-	u.setProgress(StepImport, 0, version)
-	if err := u.store.Import(ctx, ds, time.Now().UTC().Format(time.RFC3339)); err != nil {
+	return ds, nil
+}
+
+func (u *Updater) commit(ctx context.Context, src *source, ds *game.Dataset) error {
+	u.setProgress(StepImport, 0, ds.Version)
+	if err := src.store.Import(ctx, ds, time.Now().UTC().Format(time.RFC3339)); err != nil {
 		return fmt.Errorf("import into SQLite: %w", err)
 	}
-	return u.Reload(ctx)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if src == u.active {
+		u.publish(ds, src)
+	}
+	return nil
 }
 
 // extractIcons unpacks an icon archive; size is the pixel size it holds.
-func (u *Updater) extractIcons(archive, version string, size int) error {
-	u.setProgress(StepImages, 90, version)
-	ds, err := u.store.Load(context.Background())
-	if err != nil || ds == nil {
-		return err
-	}
+func (u *Updater) extractIcons(src *source, archive string, ds *game.Dataset, size int) error {
+	u.setProgress(StepImages, 90, ds.Version)
 	wanted := map[int]bool{}
 	for _, it := range ds.Items {
 		wanted[it.IconID] = true
 	}
-	count, err := release.ExtractIcons(archive, u.ImagesDir(), wanted)
+	count, err := release.ExtractIcons(archive, filepath.Join(src.dir, "images", "items"), wanted)
 	if err != nil {
 		return fmt.Errorf("extract icons: %w", err)
 	}
 	u.log.Info("item icons extracted", "count", count)
-	if err := u.store.SetMeta(store.MetaImagesSize, strconv.Itoa(size)); err != nil {
+	if err := src.store.SetMeta(store.MetaImagesSize, strconv.Itoa(size)); err != nil {
 		return err
 	}
-	return u.store.SetMeta(store.MetaImagesVersion, version)
+	return src.store.SetMeta(store.MetaImagesVersion, ds.Version)
 }
 
 // iconsOutdated reports whether the icons on disk were imported at another
 // size than the one asked for now.
-func (u *Updater) iconsOutdated() bool {
-	size, _ := u.store.Meta(store.MetaImagesSize)
+func (u *Updater) iconsOutdated(src *source) bool {
+	size, _ := src.store.Meta(store.MetaImagesSize)
 	return size != strconv.Itoa(u.opts.ImageSize)
 }
 
 // langsMissing reports whether a language asked for has no imported texts.
 // Data imported from a local directory is left alone: there is no release
 // to download the translations from.
-func (u *Updater) langsMissing(ctx context.Context, version string) bool {
+func (u *Updater) langsMissing(ctx context.Context, src *source, version string) bool {
 	if strings.HasPrefix(version, LocalVersionPrefix) {
 		return false
 	}
-	have, err := u.store.Languages(ctx)
+	have, err := src.store.Languages(ctx)
 	if err != nil {
 		u.log.Warn("cannot read the imported languages", "error", err)
 		return false
@@ -416,16 +471,17 @@ func (u *Updater) langImportFailedFor() string {
 	return u.langImportFailed
 }
 
-// StartLanguageImport imports a release again, in the background, to add
+// startLanguageImport imports a release again, in the background, to add
 // the languages it lacks. The installed data keeps working meanwhile, so a
 // failed import (no network, say) is logged, not reported as a failed
 // update, and tried again at the next start.
-func (u *Updater) StartLanguageImport(version string) error {
-	if err := u.begin(StateUpdating); err != nil {
+func (u *Updater) startLanguageImport(version string, expected *source) error {
+	src, err := u.begin(StateUpdating, "", expected)
+	if err != nil {
 		return err
 	}
 	go func() {
-		if err := u.update(context.Background(), version); err != nil {
+		if err := u.update(u.ctx, src, version); err != nil {
 			u.log.Warn("language import failed", "error", err)
 			u.mu.Lock()
 			u.langImportFailed = version
@@ -436,17 +492,18 @@ func (u *Updater) StartLanguageImport(version string) error {
 	return nil
 }
 
-// StartIconRefresh downloads the icons of the installed release again, in
+// startIconRefresh downloads the icons of the installed release again, in
 // the background, without touching the game data.
-func (u *Updater) StartIconRefresh() error {
-	if err := u.begin(StateUpdating); err != nil {
+func (u *Updater) startIconRefresh(expected *source) error {
+	src, err := u.begin(StateUpdating, "", expected)
+	if err != nil {
 		return err
 	}
 	go func() {
 		// The icons on disk keep working, so a failed refresh (no network,
 		// say) is logged and tried again at the next check, not reported as
 		// a failed update.
-		if err := u.refreshIcons(context.Background()); err != nil {
+		if err := u.refreshIcons(u.ctx, src); err != nil {
 			u.log.Warn("icon refresh failed", "error", err)
 		}
 		u.end(nil)
@@ -454,28 +511,31 @@ func (u *Updater) StartIconRefresh() error {
 	return nil
 }
 
-func (u *Updater) refreshIcons(ctx context.Context) error {
-	version, _ := u.store.Meta(store.MetaDataVersion)
-	rel, err := u.client.ByTag(ctx, version)
+func (u *Updater) refreshIcons(ctx context.Context, src *source) error {
+	ds, err := src.store.Load(ctx)
+	if err != nil || ds == nil {
+		return err
+	}
+	rel, err := src.client.ByTag(ctx, ds.Version)
 	if err != nil {
 		return fmt.Errorf("find release: %w", err)
 	}
-	cacheDir := filepath.Join(u.opts.DataDir, "cache", rel.Tag)
+	cacheDir := filepath.Join(src.dir, "cache", rel.Tag)
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return err
 	}
-	if err := u.downloadIcons(ctx, rel, cacheDir); err != nil {
+	if err := u.downloadIcons(ctx, src, rel, cacheDir, ds); err != nil {
 		return err
 	}
 	if !u.opts.KeepCache {
-		_ = os.RemoveAll(filepath.Join(u.opts.DataDir, "cache"))
+		_ = os.RemoveAll(filepath.Join(src.dir, "cache"))
 	}
 	return nil
 }
 
 // downloadIcons fetches the icon archive of a release and extracts it. A
 // release without the archive is not an error: the app shows slot glyphs.
-func (u *Updater) downloadIcons(ctx context.Context, rel *release.Release, cacheDir string) error {
+func (u *Updater) downloadIcons(ctx context.Context, src *source, rel *release.Release, cacheDir string, ds *game.Dataset) error {
 	imagesName := fmt.Sprintf("items_images_%d.tar.gz", u.opts.ImageSize)
 	imagesAsset, ok := rel.Asset(imagesName)
 	if !ok {
@@ -483,14 +543,14 @@ func (u *Updater) downloadIcons(ctx context.Context, rel *release.Release, cache
 		return nil
 	}
 	archive := filepath.Join(cacheDir, imagesName)
-	err := u.client.Download(ctx, imagesAsset, archive, func(written int64) {
+	err := src.client.Download(ctx, imagesAsset, archive, func(written int64) {
 		// Downloading is most of the work of this step.
 		u.setProgress(StepImages, percent(written, imagesAsset.Size)*9/10, rel.Tag)
 	})
 	if err != nil {
 		return fmt.Errorf("download icons: %w", err)
 	}
-	if err := u.extractIcons(archive, rel.Tag, u.opts.ImageSize); err != nil {
+	if err := u.extractIcons(src, archive, ds, u.opts.ImageSize); err != nil {
 		return err
 	}
 	// The simulator's images are small next to the item icons: a failed
@@ -501,52 +561,49 @@ func (u *Updater) downloadIcons(ctx context.Context, rel *release.Release, cache
 			u.log.Warn("release has no such archive", "asset", name)
 			continue
 		}
-		if err := u.client.Download(ctx, asset, filepath.Join(cacheDir, name), func(int64) {}); err != nil {
+		if err := src.client.Download(ctx, asset, filepath.Join(cacheDir, name), func(int64) {}); err != nil {
 			u.log.Warn("download failed", "asset", name, "error", err)
 		}
 	}
-	return u.extractFightImages(cacheDir)
+	return u.extractFightImages(src, cacheDir, ds)
 }
 
-// Reload reads the dataset from SQLite and hands it to the server.
-func (u *Updater) Reload(ctx context.Context) error {
-	ds, err := u.store.Load(ctx)
-	if err != nil {
-		return fmt.Errorf("load dataset: %w", err)
-	}
+func (u *Updater) publish(ds *game.Dataset, src *source) {
 	if ds != nil && u.onLoaded != nil {
-		u.onLoaded(ds)
+		u.onLoaded(ds, src.store, src.dir)
 	}
-	return nil
 }
 
 // Run performs the startup import or check, then checks for new releases
 // on every interval until ctx is cancelled.
 func (u *Updater) Run(ctx context.Context) {
 	cycle := func() {
-		st := u.Status()
+		st, src := u.status()
+		if st.State != StateIdle {
+			return
+		}
 		if !st.Ready {
-			if err := u.StartUpdate(""); err != nil && !errors.Is(err, ErrBusy) {
+			if err := u.startUpdate("", src); err != nil && !errors.Is(err, ErrBusy) {
 				u.log.Error("cannot start the initial import", "error", err)
 			}
 			return
 		}
 		// Languages asked for since the last import (a new default, say) are
 		// imported from the release already installed, without upgrading it.
-		if u.langsMissing(ctx, st.InstalledVersion) && u.langImportFailedFor() != st.InstalledVersion {
-			if err := u.StartLanguageImport(st.InstalledVersion); err != nil && !errors.Is(err, ErrBusy) {
+		if u.langsMissing(ctx, src, st.InstalledVersion) && u.langImportFailedFor() != st.InstalledVersion {
+			if err := u.startLanguageImport(st.InstalledVersion, src); err != nil && !errors.Is(err, ErrBusy) {
 				u.log.Error("cannot start the language import", "error", err)
 			}
 			return
 		}
 		// Icons imported at another size are fetched again; the data stays.
-		if u.iconsOutdated() {
-			if err := u.StartIconRefresh(); err != nil && !errors.Is(err, ErrBusy) {
+		if u.iconsOutdated(src) {
+			if err := u.startIconRefresh(src); err != nil && !errors.Is(err, ErrBusy) {
 				u.log.Error("cannot start the icon refresh", "error", err)
 			}
 			return
 		}
-		st, err := u.Check(ctx)
+		st, err := u.check(ctx, src)
 		if err != nil {
 			if !errors.Is(err, ErrBusy) {
 				u.log.Warn("release check failed", "error", err)
@@ -558,7 +615,7 @@ func (u *Updater) Run(ctx context.Context) {
 		}
 		u.log.Info("a new game data release is available", "installed", st.InstalledVersion, "latest", st.LatestVersion)
 		if u.opts.AutoUpdate {
-			if err := u.StartUpdate(""); err != nil && !errors.Is(err, ErrBusy) {
+			if err := u.startUpdate("", src); err != nil && !errors.Is(err, ErrBusy) {
 				u.log.Error("cannot start the update", "error", err)
 			}
 		}

@@ -24,13 +24,13 @@ func newServer(t *testing.T, withData bool) *httptest.Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	srv := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)), Access{AllowedOrigins: []string{devOrigin}, LocalOnly: true}, "")
+	srv := New(slog.New(slog.NewTextHandler(io.Discard, nil)), Access{AllowedOrigins: []string{devOrigin}, LocalOnly: true}, "")
 	if withData {
 		ds := gametest.Dataset()
 		if err := st.Import(context.Background(), ds, "2026-01-01T00:00:00Z"); err != nil {
 			t.Fatal(err)
 		}
-		srv.SetDataset(ds)
+		srv.SetDataset(ds, st, "")
 	}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)

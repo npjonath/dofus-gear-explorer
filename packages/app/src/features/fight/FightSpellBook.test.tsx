@@ -24,7 +24,7 @@ it("keeps variant partners visible and previews the spell matching a new search"
       iconId: 2,
     },
   ]
-  query.setQueryData(["fight-book", "http://api.test", "fr", 6, "test"], spells)
+  query.setQueryData(["fight-book", "http://api.test", "fr", 6, "test", undefined], spells)
   const onSelect = vi.fn()
   render(
     <PlatformProvider platform={{ kind: "web", apiBaseUrl: "http://api.test", version: "1" }}>

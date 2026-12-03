@@ -5,11 +5,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
-
-	"dofusdb/api/internal/store"
 )
 
 const devOrigin = "http://localhost:5173"
@@ -72,12 +69,7 @@ func TestGuard(t *testing.T) {
 }
 
 func TestGuardPublic(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	srv := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)), Access{AllowedOrigins: []string{"*"}}, "")
+	srv := New(slog.New(slog.NewTextHandler(io.Discard, nil)), Access{AllowedOrigins: []string{"*"}}, "")
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 

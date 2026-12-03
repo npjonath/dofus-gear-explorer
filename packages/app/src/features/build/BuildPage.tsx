@@ -365,6 +365,7 @@ function Problems({ evaluation }: { evaluation: Evaluation }) {
 export function BuildPage({ meta }: { meta: Meta }) {
   const { t, slotName } = useI18n()
   const build = useActiveBuild()
+  const breedAvailable = build.breedId === null || meta.breeds.some((breed) => breed.id === build.breedId)
   const platform = usePlatform()
   const shareByLink = platform.kind === "web" && window.location.protocol.startsWith("http")
   const stuffTab = useStore((s) => s.stuffTab)
@@ -488,8 +489,8 @@ export function BuildPage({ meta }: { meta: Meta }) {
           onChange={(event) => updateBuild(build.id, { name: event.target.value })}
         />
         <Select
-          value={build.breedId === null ? null : String(build.breedId)}
-          placeholder={t("build.breed")}
+          value={breedAvailable && build.breedId !== null ? String(build.breedId) : null}
+          placeholder={t(breedAvailable ? "build.breed" : "build.breedUnavailable")}
           onValueChange={(id) => updateBuild(build.id, { breedId: id ? Number(id) : null })}
         >
           <SelectTrigger aria-label={t("build.breed")} className="w-auto! min-w-32 justify-between">
@@ -517,7 +518,9 @@ export function BuildPage({ meta }: { meta: Meta }) {
           <SegmentedControlIndicator />
           <SegmentedControlItem value="gear">{t("build.view.gear")}</SegmentedControlItem>
           <SegmentedControlItem value="damage">{t("build.view.damage")}</SegmentedControlItem>
-          <SegmentedControlItem value="fight" id="build-open-fight">{t("build.view.fight")}</SegmentedControlItem>
+          <SegmentedControlItem value="fight" id="build-open-fight" disabled={!breedAvailable}>
+            {t("build.view.fight")}
+          </SegmentedControlItem>
         </SegmentedControl>
         {build.savedSearch && (
           <Button

@@ -2,6 +2,7 @@ import type {
   AttackRange,
   BuildInput,
   DamageResult,
+  DataChannel,
   DataStatus,
   Evaluation,
   FightAction,
@@ -38,6 +39,7 @@ export interface ApiClient {
   status(): Promise<DataStatus>
   checkForUpdate(): Promise<DataStatus>
   startUpdate(): Promise<DataStatus>
+  switchChannel(channel: DataChannel): Promise<DataStatus>
   meta(lang: Lang): Promise<Meta>
   items(lang: Lang, query: ItemQuery, limit: number, offset: number, signal?: AbortSignal): Promise<ItemList>
   item(lang: Lang, id: number): Promise<ItemDetail>
@@ -107,6 +109,7 @@ export function createApiClient(baseUrl: string): ApiClient {
     status: () => request("/api/data/status"),
     checkForUpdate: () => post("/api/data/check", {}),
     startUpdate: () => post("/api/data/update", {}),
+    switchChannel: (channel) => post("/api/data/channel", { channel }),
     meta: (lang) => request(`/api/meta?lang=${lang}`),
     items: (lang, query, limit, offset, signal) => {
       const params = new URLSearchParams({ lang, limit: String(limit), offset: String(offset) })

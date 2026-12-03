@@ -512,8 +512,12 @@ export interface SolverPage {
   total: number
 }
 
+export type DataChannel = "stable" | "beta"
+
 export interface DataStatus {
   state: "idle" | "checking" | "updating"
+  channel?: DataChannel
+  targetChannel?: DataChannel
   ready: boolean
   installedVersion: string
   importedAt: string
@@ -589,6 +593,7 @@ export interface FightMark {
 }
 
 export interface FightState {
+  catalogue?: string
   portals?: FightPortal[]
   activeId?:number
   board: FightBoard

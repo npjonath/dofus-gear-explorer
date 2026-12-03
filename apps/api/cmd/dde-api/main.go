@@ -115,17 +115,21 @@ func run(command string, cfg *config, log *slog.Logger) error {
 	}
 	// Bound to this computer only, the API also rejects requests addressed to another name.
 	access := httpapi.Access{AllowedOrigins: origins, LocalOnly: httpapi.IsLoopbackHost(cfg.addr)}
-	server := httpapi.New(st, log, access, cfg.webDir)
+	server := httpapi.New(log, access, cfg.webDir)
 	client := release.NewClient(cfg.repo, os.Getenv("GITHUB_TOKEN"))
 	up := updater.New(st, client, updater.Options{
 		DataDir: cfg.dataDir, Langs: langs, ImageSize: cfg.imageSize,
 		FightAssetsFallbackDir: cfg.fightAssetsFallbackDir,
 		CheckInterval:          cfg.checkInterval, AutoUpdate: cfg.autoUpdate, KeepCache: cfg.keepCache,
 	}, log, server.SetDataset)
+	defer up.Close()
 	server.SetUpdater(up)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if err := up.Restore(ctx); err != nil {
+		return err
+	}
 
 	switch command {
 	case "sync":
@@ -154,9 +158,6 @@ func run(command string, cfg *config, log *slog.Logger) error {
 		return nil
 
 	case "serve":
-		if err := up.Reload(ctx); err != nil {
-			return err
-		}
 		listener, err := net.Listen("tcp", cfg.addr)
 		if err != nil {
 			return err

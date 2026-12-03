@@ -166,11 +166,12 @@ func validState(st *fight.State) bool {
 	return true
 }
 
-func (s *Server) handleFight(w http.ResponseWriter, r *http.Request, eng *engine.Engine, lang string) {
+func (s *Server) handleFight(w http.ResponseWriter, r *http.Request, data *catalogue, lang string) {
 	var req fightRequest
 	if !decodeBody(w, r, &req) {
 		return
 	}
+	eng := data.engine
 	sim := fightSim(eng, &req, lang)
 	sim.Creatures = s.fightCreatures()
 	out := fightDTO{Events: []fight.Event{}, Spells: []fightSlotDTO{}, Names: map[int]string{}}
@@ -191,10 +192,14 @@ func (s *Server) handleFight(w http.ResponseWriter, r *http.Request, eng *engine
 		} else {
 			st = sim.Start(dummies)
 		}
+	case st.Catalogue != "" && st.Catalogue != data.key:
+		writeError(w, http.StatusConflict, "fight_catalogue_changed", "Start a new fight with the active game data.")
+		return
 	case !validState(st):
 		writeError(w, http.StatusBadRequest, "bad_request", "The fight sent cannot be played.")
 		return
 	}
+	st.Catalogue = data.key
 	if a := req.Action; a != nil && req.State != nil {
 		var events []fight.Event
 		switch a.Type {
@@ -290,16 +295,20 @@ func (s *Server) handleFight(w http.ResponseWriter, r *http.Request, eng *engine
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) handleFightAim(w http.ResponseWriter, r *http.Request, eng *engine.Engine, lang string) {
+func (s *Server) handleFightAim(w http.ResponseWriter, r *http.Request, data *catalogue, lang string) {
 	var req fightRequest
 	if !decodeBody(w, r, &req) {
+		return
+	}
+	if req.State != nil && req.State.Catalogue != "" && req.State.Catalogue != data.key {
+		writeError(w, http.StatusConflict, "fight_catalogue_changed", "Start a new fight with the active game data.")
 		return
 	}
 	if !validState(req.State) {
 		writeError(w, http.StatusBadRequest, "bad_request", "The fight sent cannot be played.")
 		return
 	}
-	sim := fightSim(eng, &req, lang)
+	sim := fightSim(data.engine, &req, lang)
 	sim.Creatures = s.fightCreatures()
 	aim := sim.Aim(req.State, req.Spell)
 	if aim == nil {

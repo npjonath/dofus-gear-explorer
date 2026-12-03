@@ -100,7 +100,9 @@ The API checks for a new release at startup and every six hours.
 - By default it only **reports** the update: the app shows a banner with the new version and an "Update" button.
 - With `--auto-update` (or `DDE_AUTO_UPDATE=true`) it imports new releases by itself.
 
-An import replaces the data in one transaction, so the app keeps serving the previous release until the new one is complete. Saved stuffs reference items by their game id and survive updates.
+An import replaces the catalogue in one transaction. With the default release repository, **Game data → Data channel** switches between Stable ([dofusdude/dofus3-main](https://github.com/dofusdude/dofus3-main/releases)) and Beta ([dofusdude/dofus3-beta](https://github.com/dofusdude/dofus3-beta/releases)). Stable keeps its existing directory. Beta uses the `beta/` subdirectory for its database, images and download cache. The current catalogue stays available while a channel's first import runs. Switching to a cached channel works offline, including when its version number is lower.
+
+Saved builds, search criteria and the locally imported fight asset pack are shared. The combat simulator loads the classes, spells and rules of the active catalogue. Equipment and classes available only on Beta are available again when returning to Beta. The optional `--repo` override uses a single repository when set to a custom source.
 
 From the command line:
 
@@ -154,7 +156,8 @@ When it listens on a loopback address (the default), it also rejects requests ad
 | --- | --- |
 | `GET /api/data/status` | Installed and latest versions, update progress |
 | `POST /api/data/check` | Look for a new release now |
-| `POST /api/data/update` | Import the latest release |
+| `POST /api/data/update` | Import the latest release on the active channel |
+| `POST /api/data/channel` | Switch to `stable` or `beta` with `{"channel":"beta"}`. The current channel stays active during import. |
 | `GET /api/meta` | Characteristics, item types, slots |
 | `GET /api/items` | Search equipment: `q`, `slots`, `levelMin`, `levelMax`, `stat=11:gte:300`, `passive=true`, `sort`, `order`; paged with `offset` and `limit` (50 by default, 200 at most), `total` in the answer |
 | `GET /api/items/{id}` | One item with its set |

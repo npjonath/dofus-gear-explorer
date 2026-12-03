@@ -19,6 +19,7 @@ import (
 )
 
 const DefaultRepo = "dofusdude/dofus3-main"
+const BetaRepo = "dofusdude/dofus3-beta"
 
 type Asset struct {
 	Name string `json:"name"`

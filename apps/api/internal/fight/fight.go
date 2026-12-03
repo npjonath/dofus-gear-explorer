@@ -128,6 +128,7 @@ type Use struct {
 // State is a fight as it stands. The interface holds it and sends it back
 // with each action.
 type State struct {
+	Catalogue    string   `json:"catalogue,omitempty"`
 	Portals      []Portal `json:"portals,omitempty"`
 	ActiveID     int      `json:"activeId,omitempty"`
 	LastEntityID int      `json:"lastEntityId,omitempty"`

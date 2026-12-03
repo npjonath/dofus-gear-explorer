@@ -96,7 +96,7 @@ export function Shell() {
     ]
     body = screens.map(([route, render]) =>
       visited.has(route) ? (
-        <div key={route} className="h-full" hidden={location.route !== route}>
+        <div key={`${route}:${data.channel ?? ""}`} className="h-full" hidden={location.route !== route}>
           {render()}
         </div>
       ) : null
@@ -123,7 +123,7 @@ export function Shell() {
           ))}
         </nav>
         <span className="flex-1" />
-        {data?.ready && (
+        {data && (
           <DataStatusButton status={data} />
         )}
         <SegmentedControl

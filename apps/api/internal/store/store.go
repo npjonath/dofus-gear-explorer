@@ -19,6 +19,9 @@ import (
 // written by another schema version is rebuilt and its data re-imported.
 const schemaVersion = "12"
 
+const MetaDataChannel = "data_channel"
+const MetaLatestPublishedAt = "latest_published_at"
+
 // Meta keys.
 const (
 	MetaSchemaVersion = "schema_version"

@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { CheckIcon, LockKeyholeIcon, SearchIcon } from "lucide-react"
 import * as React from "react"
+import { useDataKey } from "../../api/queries"
 import type { FightBookSpell, FightSlot } from "../../api/types"
 import { useI18n } from "../../i18n"
 import { useApi } from "../../platform"
@@ -24,8 +25,9 @@ interface Props {
 export function FightSpellBook({ breedId, breedName, level, slots, selected, onSelect, sheet, pack }: Props) {
   const api = useApi()
   const { lang, t } = useI18n()
+  const dataKey = useDataKey()
   const book = useQuery({
-    queryKey: ["fight-book", api.baseUrl, lang, breedId, pack],
+    queryKey: ["fight-book", api.baseUrl, lang, breedId, pack, dataKey],
     queryFn: ({ signal }) => api.fightBook(lang, breedId, signal),
     staleTime: 60_000,
   })

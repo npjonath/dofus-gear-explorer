@@ -32,9 +32,9 @@ export function useDataStatus() {
  * Identifies the imported data in query keys. It changes with every import,
  * including one of the same release that adds a language.
  */
-function useDataKey(): string | undefined {
+export function useDataKey(): string | undefined {
   const status = useDataStatus().data
-  return status && `${status.installedVersion}@${status.importedAt}`
+  return status?.ready ? `${status.channel ?? ""}/${status.installedVersion}@${status.importedAt}` : undefined
 }
 
 export function useCheckForUpdate() {
@@ -55,16 +55,29 @@ export function useStartUpdate() {
   })
 }
 
+export function useSwitchDataChannel() {
+  const api = useApi()
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: api.switchChannel,
+    onSuccess: async (status: DataStatus) => {
+      await client.cancelQueries({ queryKey: ["status"] })
+      client.setQueryData(["status"], status)
+    },
+  })
+}
+
 export function useMeta() {
   const api = useApi()
   const lang = useStore((s) => s.lang)
+  const channel = useDataStatus().data?.channel
   const version = useDataKey()
   return useQuery({
-    queryKey: ["meta", lang, version],
+    queryKey: ["meta", lang, version, channel],
     queryFn: () => api.meta(lang),
     enabled: version !== undefined,
     staleTime: Infinity,
-    placeholderData: keepPreviousData,
+    placeholderData: (previous, previousQuery) => previousQuery?.queryKey[3] === channel ? previous : undefined,
   })
 }
 
