@@ -1,8 +1,9 @@
 import { Button } from "@ui-sdk/react/button"
 import { Popover, PopoverContent, PopoverDescription, PopoverTitle, PopoverTrigger } from "@ui-sdk/react/popover"
 import { Progress, ProgressIndicator, ProgressLabel, ProgressTrack, ProgressValue } from "@ui-sdk/react/progress"
+import { SegmentedControl, SegmentedControlIndicator, SegmentedControlItem } from "@ui-sdk/react/segmented-control"
 import { DatabaseIcon } from "lucide-react"
-import { useCheckForUpdate, useStartUpdate } from "../api/queries"
+import { useCheckForUpdate, useStartUpdate, useSwitchDataChannel } from "../api/queries"
 import type { DataStatus } from "../api/types"
 import { useI18n, type Translate } from "../i18n"
 
@@ -30,30 +31,47 @@ export function DataStatusButton({ status }: { status: DataStatus }) {
   const { t, date } = useI18n()
   const check = useCheckForUpdate()
   const update = useStartUpdate()
-  const busy = status.state !== "idle"
+  const change = useSwitchDataChannel()
+  const busy = status.state !== "idle" || change.isPending
 
   return (
     <Popover>
       <PopoverTrigger className="btn-ghost gap-2">
         <DatabaseIcon aria-hidden="true" className="size-4" />
-        <span className="max-md:sr-only">{t("data.version", { version: status.installedVersion })}</span>
+        <span className="max-md:sr-only">
+          {status.ready ? t(status.channel === "beta" ? "data.betaVersion" : "data.version", { version: status.installedVersion }) : t("data.catalogue")}
+        </span>
         {status.updateAvailable && <span className="pip" data-tone="notice" aria-hidden="true" />}
       </PopoverTrigger>
-      <PopoverContent align="end" className="grid w-80 gap-3">
+      <PopoverContent align="end" className="grid w-80 max-w-[calc(100vw-1rem)] gap-3">
         <PopoverTitle className="section-title">
-          {status.updateAvailable
-            ? t("data.updateAvailable", { latest: status.latestVersion, installed: status.installedVersion })
-            : t("data.upToDate")}
+          {t("data.catalogue")}
         </PopoverTitle>
+        {status.channel && (
+          <div className="grid justify-items-start gap-1.5">
+            <span className="font-semibold">{t("data.channel")}</span>
+            <SegmentedControl
+              aria-label={t("data.channel")}
+              value={status.channel}
+              onValueChange={(next) => {
+                if (!busy && (next === "stable" || next === "beta") && next !== status.channel) change.mutate(next)
+              }}
+            >
+              <SegmentedControlIndicator />
+              <SegmentedControlItem value="stable" disabled={busy}>{t("data.channel.stable")}</SegmentedControlItem>
+              <SegmentedControlItem value="beta" disabled={busy}>{t("data.channel.beta")}</SegmentedControlItem>
+            </SegmentedControl>
+            <p className="m-0 text-ink-2">{t("data.channelHint")}</p>
+          </div>
+        )}
         <dl className="m-0 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1">
           <dt className="text-ink-2">{t("data.installed")}</dt>
-          <dd className="m-0 font-semibold">{status.installedVersion}</dd>
+          <dd className="m-0 font-semibold">{status.installedVersion || "–"}</dd>
           <dt className="text-ink-2">{t("data.latest")}</dt>
           <dd className="m-0 font-semibold">{status.latestVersion || "–"}</dd>
         </dl>
         <PopoverDescription className="m-0 text-ink-2">
-          {t("data.imported", { date: date(status.importedAt) })}
-          <br />
+          {status.importedAt && <>{t("data.imported", { date: date(status.importedAt) })}<br /></>}
           {status.lastCheckedAt && t("data.checked", { date: date(status.lastCheckedAt) })}
           {status.autoUpdate && (
             <>
@@ -67,6 +85,7 @@ export function DataStatusButton({ status }: { status: DataStatus }) {
             {t("data.checkFailed")}
           </p>
         )}
+        {change.isError && <p className="m-0 text-bad" role="alert">{t("data.switchRequestFailed")}</p>}
         <div className="flex gap-2">
           <Button disabled={busy} onClick={() => check.mutateAsync().catch(() => undefined)}>
             {status.state === "checking" ? t("data.checking") : t("data.check")}
@@ -85,11 +104,15 @@ export function DataStatusButton({ status }: { status: DataStatus }) {
 export function DataBanner({ status }: { status: DataStatus }) {
   const { t } = useI18n()
   const update = useStartUpdate()
+  const change = useSwitchDataChannel()
+  const target = status.targetChannel
 
   if (status.state === "updating") {
     return (
       <div className="banner" role="status">
-        <strong>{t("data.updating", { version: status.progress?.target || status.latestVersion })}</strong>
+        <strong>{target
+          ? t("data.switching", { channel: t(`data.channel.${target}`) })
+          : t("data.updating", { version: status.progress?.target || status.latestVersion })}</strong>
         <div className="min-w-60 flex-1">
           <UpdateProgress status={status} />
         </div>
@@ -99,8 +122,12 @@ export function DataBanner({ status }: { status: DataStatus }) {
   if (status.error) {
     return (
       <div className="banner" data-kind="error" role="alert">
-        <span className="flex-1">{t("data.failed", { error: status.error })}</span>
-        <Button onClick={() => update.mutateAsync()}>{t("data.retry")}</Button>
+        <span className="flex-1">{target
+          ? t("data.switchFailed", { channel: t(`data.channel.${target}`), error: status.error })
+          : t("data.failed", { error: status.error })}</span>
+        <Button disabled={change.isPending || update.isPending} onClick={() => target ? change.mutate(target) : update.mutate()}>
+          {t("data.retry")}
+        </Button>
       </div>
     )
   }

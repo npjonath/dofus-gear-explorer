@@ -70,7 +70,12 @@ func page(solutions []solutionDTO, offset, limit int) []solutionDTO {
 }
 
 func (s *Server) handleResults(w http.ResponseWriter, r *http.Request) {
-	solutions, ok := s.results.get(r.PathValue("id"))
+	data := s.data.Load()
+	var solutions []solutionDTO
+	var ok bool
+	if data != nil {
+		solutions, ok = data.results.get(r.PathValue("id"))
+	}
 	if !ok {
 		writeError(w, http.StatusNotFound, "results_expired", "These results are no longer kept; run the search again.")
 		return

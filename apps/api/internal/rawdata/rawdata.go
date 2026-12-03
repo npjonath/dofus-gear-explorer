@@ -30,7 +30,9 @@ var DataFiles = []string{
 	"spells.json",
 	"spell_levels.json",
 	"spell_variants.json",
+	"spell_types.json",
 	"breeds.json",
+	"monsters.json",
 }
 
 // LangFile returns the translation asset name for a language code.
@@ -123,6 +125,7 @@ type rawSpell struct {
 	DescriptionID flexInt `json:"descriptionId"`
 	IconID        int     `json:"iconId"`
 	TypeID        int     `json:"typeId"`
+	AdminName     string  `json:"adminName"`
 }
 
 // rawSpellHead is what the spell importer needs of a spell.
@@ -130,8 +133,6 @@ type rawSpellHead = rawSpell
 
 // Game ids the importer relies on.
 const (
-	// effectPassive attaches a spell to an item: a Dofus or legendary passive.
-	effectPassive = 1175
 	// typeTranscendenceRune is the item type of transcendence runes.
 	typeTranscendenceRune = 211
 	// effectRuneDensity carries, on a transcendence rune, the weight the rune
@@ -155,6 +156,7 @@ type rawCategory struct {
 }
 
 type rawType struct {
+	RawZone     string  `json:"rawZone"`
 	ID          int     `json:"id"`
 	NameID      flexInt `json:"nameId"`
 	SuperTypeID int     `json:"superTypeId"`
@@ -523,9 +525,9 @@ func Parse(dir, version string, langs []string) (*game.Dataset, error) {
 			if !ok {
 				continue
 			}
-			if inst.ActionID == effectPassive {
+			if inst.ActionID == game.EffectEquipPassive {
 				if sp, ok := spellByID[inst.DiceNum]; ok && item.Passive == nil {
-					item.Passive = &game.Passive{Name: game.Texts{}, Description: game.Texts{}}
+					item.Passive = &game.Passive{Name: game.Texts{}, Description: game.Texts{}, SpellID: sp.ID}
 					passiveSpells[item.Passive] = sp
 				}
 				continue
@@ -580,9 +582,13 @@ func Parse(dir, version string, langs []string) (*game.Dataset, error) {
 	sort.Slice(ds.Items, func(a, b int) bool { return ds.Items[a].ID < ds.Items[b].ID })
 	sort.Slice(ds.Runes, func(a, b int) bool { return ds.Runes[a].ID < ds.Runes[b].ID })
 
-	ds.Breeds, ds.Spells, err = parseSpells(dir, rawSpells, want)
-	if err != nil {
-		return nil, err
+	var startTypes map[int]game.Texts
+	// The passive of an item is a spell its wearer's fights start with.
+	var passives []int
+	for _, it := range ds.Items {
+		if it.Passive != nil {
+			passives = append(passives, it.Passive.SpellID)
+		}
 	}
 	for _, id := range game.AttackStats {
 		if _, known := charByID[id]; known {
@@ -619,6 +625,15 @@ func Parse(dir, version string, langs []string) (*game.Dataset, error) {
 				if !ok {
 					continue
 				}
+				if inst.ActionID == game.EffectEquipPassive {
+					if _, ok := spellByID[inst.DiceNum]; ok {
+						set.Bonuses[i+1] = append(set.Bonuses[i+1], game.SetBonus{
+							EffectID: inst.ActionID, StatID: -1, Value: inst.DiceNum,
+						})
+						passives = append(passives, inst.DiceNum)
+					}
+					continue
+				}
 				def, ok := effectByID[inst.ActionID]
 				if !ok {
 					continue
@@ -645,6 +660,10 @@ func Parse(dir, version string, langs []string) (*game.Dataset, error) {
 		ds.Sets = append(ds.Sets, set)
 	}
 	sort.Slice(ds.Sets, func(a, b int) bool { return ds.Sets[a].ID < ds.Sets[b].ID })
+	ds.Breeds, ds.Spells, startTypes, err = parseSpells(dir, rawSpells, effectByID, passives, want)
+	if err != nil {
+		return nil, err
+	}
 
 	// Items may point at sets that were dropped (cosmetic or single-item).
 	keptSets := map[int]bool{}
@@ -662,7 +681,7 @@ func Parse(dir, version string, langs []string) (*game.Dataset, error) {
 			continue
 		}
 		it := game.ItemType{
-			ID: t.ID, SuperTypeID: t.SuperTypeID,
+			ID: t.ID, SuperTypeID: t.SuperTypeID, RawZone: t.RawZone,
 			Slot: game.SlotBySuperType[t.SuperTypeID], Name: game.Texts{},
 		}
 		want(it.Name, t.NameID)
@@ -741,6 +760,12 @@ func Parse(dir, version string, langs []string) (*game.Dataset, error) {
 				p.target[lang] = s
 			}
 		}
+		for i := range ds.Spells {
+			d := ds.Spells[i].Description
+			if text, ok := d[lang]; ok {
+				d[lang] = cleanPassive(text, "")
+			}
+		}
 		for i := range ds.Items {
 			if p := ds.Items[i].Passive; p != nil {
 				p.Description[lang] = cleanPassive(p.Description[lang], p.Name[lang])
@@ -761,5 +786,6 @@ func Parse(dir, version string, langs []string) (*game.Dataset, error) {
 			}
 		}
 	}
+	assignStartSpells(ds, startTypes)
 	return ds, nil
 }

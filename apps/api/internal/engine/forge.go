@@ -101,6 +101,19 @@ var ForgeableSlots = map[game.Slot]bool{
 	game.SlotHat: true, game.SlotCloak: true, game.SlotWeapon: true, game.SlotShield: true,
 }
 
+// CanTakeDraco uses set IDs so the restriction holds in every language.
+func CanTakeDraco(it *game.Item) bool {
+	if !ForgeableSlots[it.Slot] {
+		return false
+	}
+	switch it.SetID {
+	case 210, 277, 460: // Boréale, Nocturlabe, Volkorne
+		return false
+	default:
+		return true
+	}
+}
+
 // LimitedExos are the exos that count once per character, whatever the number
 // of items carrying one: AP, MP and Range. An item holds one of them at most.
 var LimitedExos = []int{game.StatAP, game.StatMP, game.StatRange}
@@ -131,6 +144,7 @@ const (
 	ForgeIssueWeight        = "forge_weight"
 	ForgeIssueTranscendence = "forge_transcendence"
 	ForgeIssueDraco         = "forge_draco"
+	ForgeIssueDracoSet      = "forge_draco_set"
 	ForgeIssueElement       = "forge_element"
 )
 
@@ -157,7 +171,8 @@ type Forged struct {
 	Issues []string
 	Vector []game.StatValue
 	// Runes lists the transcendence runes the item can take as it stands.
-	Runes []int
+	Runes        []int
+	DracoOptions []Draco
 	// Weight is the forgemagic weight the overs and exos of the item use, out
 	// of game.ForgeLineWeight.
 	Weight float64
@@ -231,6 +246,13 @@ func (e *Engine) lineCap(statID, naturalMax int) int {
 	return naturalMax
 }
 
+func (e *Engine) lineFloor(statID, naturalMin int) int {
+	if st := e.Catalog.StatByID[statID]; st != nil && st.Weight > 0 {
+		return min(0, naturalMin)
+	}
+	return naturalMin
+}
+
 // runeFits reports whether a transcendence rune can land on a line holding
 // value: the weight of the line plus the density of the rune must stay
 // within the weight one line may carry.
@@ -245,6 +267,15 @@ func (e *Engine) runeFits(rn *game.Rune, value int) bool {
 // Forge applies mods to an item. Invalid requests are reported in Issues and
 // applied as far as they make sense, so the player still sees numbers.
 func (e *Engine) Forge(it *game.Item, mods *ItemMods) Forged {
+	return e.forge(it, mods, false)
+}
+
+// ForgeWithDracoOptions also reports conversions available on the pre-Draco roll.
+func (e *Engine) ForgeWithDracoOptions(it *game.Item, mods *ItemMods) Forged {
+	return e.forge(it, mods, true)
+}
+
+func (e *Engine) forge(it *game.Item, mods *ItemMods, listDracos bool) Forged {
 	cat := e.Catalog
 	order, natural := naturalLines(it)
 	values := make(map[int]int, len(order)+4)
@@ -307,9 +338,9 @@ func (e *Engine) Forge(it *game.Item, mods *ItemMods) Forged {
 				issue(ForgeIssueLine)
 				value = limit
 			}
-			if value < r.min {
+			if floor := e.lineFloor(id, r.min); value < floor {
 				issue(ForgeIssueLine)
-				value = r.min
+				value = floor
 			}
 			values[id] = value
 			if value > r.max {
@@ -370,16 +401,10 @@ func (e *Engine) Forge(it *game.Item, mods *ItemMods) Forged {
 			issue(ForgeIssueWeight)
 		}
 
-		if mods.Draco != nil {
-			if !e.applyDraco(mods.Draco, natural, values, origin, &order) {
-				issue(ForgeIssueDraco)
-			}
-		}
 	}
 
-	// The transcendence rune comes last: it seals the item, so its weight
-	// rule is judged on the lines as they stand, dracorune included. It
-	// needs an item with neither over nor exo.
+	// A transcendence goes on before the Dracorune, using the original element
+	// and the weight of the actual roll. A Dracorune seals the item afterwards.
 	if ForgeableSlots[it.Slot] && !forged {
 		for i := range cat.Runes {
 			if rn := &cat.Runes[i]; e.runeFits(rn, values[rn.StatID]) {
@@ -389,14 +414,25 @@ func (e *Engine) Forge(it *game.Item, mods *ItemMods) Forged {
 	}
 	if !mods.Empty() && mods.Transcendence != 0 {
 		rn := cat.RuneByID[mods.Transcendence]
-		if rn == nil {
+		if rn == nil || forged || !e.runeFits(rn, values[rn.StatID]) {
 			issue(ForgeIssueTranscendence)
 		} else {
-			if forged || !e.runeFits(rn, values[rn.StatID]) {
-				issue(ForgeIssueTranscendence)
-			}
 			addLine(rn.StatID, rn.Value, OriginTranscendence)
 			runeBonus[rn.StatID] = rn.Value
+		}
+	}
+	dracoAllowed := CanTakeDraco(it)
+	if listDracos && dracoAllowed {
+		out.DracoOptions = e.dracoOptions(values)
+	}
+	if mods != nil && mods.Draco != nil {
+		switch {
+		case !dracoAllowed:
+			issue(ForgeIssueDracoSet)
+		case !e.applyDraco(mods.Draco, values, origin, runeBonus, &order):
+			issue(ForgeIssueDraco)
+		default:
+			out.Runes = nil
 		}
 	}
 
@@ -422,25 +458,26 @@ func (e *Engine) Forge(it *game.Item, mods *ItemMods) Forged {
 
 // applyDraco converts lines in place. It reports false when the rune cannot
 // be used that way on this item.
-func (e *Engine) applyDraco(d *Draco, natural map[int]naturalRange, values map[int]int, origin map[int]string, order *[]int) bool {
-	has := func(id int) bool { _, ok := natural[id]; return ok && id >= 0 }
+func (e *Engine) applyDraco(d *Draco, values map[int]int, origin map[int]string, runeBonus map[int]int, order *[]int) bool {
+	if !e.canConvert(d, values) {
+		return false
+	}
 
 	// move turns the line of one stat into another, keeping its place.
 	move := func(from, to int) bool {
-		value, ok := values[from]
-		if !ok || from < 0 || to < 0 || e.Catalog.StatByID[to] == nil {
+		value := values[from]
+		if value == 0 || from < 0 || to < 0 || e.Catalog.StatByID[to] == nil {
 			return false
 		}
 		delete(values, from)
 		delete(origin, from)
-		if _, exists := values[to]; exists {
-			values[to] += value
-			origin[to] = OriginDraco
-			return true
-		}
-		for i, id := range *order {
-			if id == from {
-				(*order)[i] = to
+		runeBonus[to] += runeBonus[from]
+		delete(runeBonus, from)
+		if _, exists := values[to]; !exists {
+			for i, id := range *order {
+				if id == from {
+					(*order)[i] = to
+				}
 			}
 		}
 		values[to] = value
@@ -450,23 +487,13 @@ func (e *Engine) applyDraco(d *Draco, natural map[int]naturalRange, values map[i
 
 	switch d.Rune {
 	case DracoTurquoise, DracoEmerald, DracoCrimson, DracoOchre:
-		target := DracoTargets[d.Rune]
-		from, ok := ElementTable[d.From]
-		to := ElementTable[target]
-		// The element obtained must not already be on the item.
-		if !ok || d.From == target || d.From == "neutral" || has(to.Stat) || has(to.Damage) {
-			return false
-		}
+		from, to := ElementTable[d.From], ElementTable[DracoTargets[d.Rune]]
 		movedStat := move(from.Stat, to.Stat)
 		movedDamage := move(from.Damage, to.Damage)
 		return movedStat || movedDamage
 
 	case DracoIvory:
-		from, okFrom := ElementTable[d.From]
-		to, okTo := ElementTable[d.To]
-		if !okFrom || !okTo || d.From == d.To || has(to.ResFixed) || has(to.ResPercent) {
-			return false
-		}
+		from, to := ElementTable[d.From], ElementTable[d.To]
 		movedFixed := move(from.ResFixed, to.ResFixed)
 		movedPercent := move(from.ResPercent, to.ResPercent)
 		return movedFixed || movedPercent
@@ -475,23 +502,28 @@ func (e *Engine) applyDraco(d *Draco, natural map[int]naturalRange, values map[i
 		// Positive elemental lines merge into one Power line and one Damage
 		// line worth 70% of the highest; negative lines stay as they are.
 		merge := func(ids []int, into int) bool {
-			best := 0
+			if e.Catalog.StatByID[into] == nil {
+				return false
+			}
+			best, withoutRune := 0, 0
 			for _, id := range ids {
 				if value := values[id]; value > 0 {
-					if value > best {
-						best = value
-					}
+					best = max(best, value)
+					withoutRune = max(withoutRune, value-runeBonus[id])
 					delete(values, id)
 					delete(origin, id)
+					delete(runeBonus, id)
 				}
 			}
-			if best == 0 || e.Catalog.StatByID[into] == nil {
+			if best == 0 {
 				return false
 			}
 			if _, exists := values[into]; !exists {
 				*order = append(*order, into)
 			}
-			values[into] += int(float64(best)*ebonyKeep + 1e-9)
+			converted := int(float64(best)*ebonyKeep + 1e-9)
+			values[into] += converted
+			runeBonus[into] += converted - int(float64(withoutRune)*ebonyKeep+1e-9)
 			origin[into] = OriginDraco
 			return true
 		}
@@ -510,49 +542,113 @@ func (e *Engine) applyDraco(d *Draco, natural map[int]naturalRange, values map[i
 	return false
 }
 
-// DracoOptions lists the conversions a dracorune can do on an item, judged
-// on its natural lines.
-func (e *Engine) DracoOptions(it *game.Item) []Draco {
-	if !ForgeableSlots[it.Slot] {
+// canConvert checks which signed lines are actually present before application.
+func (e *Engine) canConvert(d *Draco, values map[int]int) bool {
+	from, known := ElementTable[d.From]
+	switch d.Rune {
+	case DracoTurquoise, DracoEmerald, DracoCrimson, DracoOchre:
+		target := DracoTargets[d.Rune]
+		to := ElementTable[target]
+		return known && d.From != "neutral" && d.From != target &&
+			e.canMove(values, from.Stat, from.Damage, to.Stat, to.Damage)
+	case DracoIvory:
+		to, ok := ElementTable[d.To]
+		return known && ok && d.From != d.To &&
+			e.canMove(values, from.ResFixed, from.ResPercent, to.ResFixed, to.ResPercent)
+	case DracoEbony:
+		power, damage := e.Catalog.StatByID[game.StatPower] != nil, e.Catalog.StatByID[statAllDamage] != nil
+		for _, name := range Elements {
+			el := ElementTable[name]
+			if (power && el.Stat >= 0 && values[el.Stat] > 0) || (damage && values[el.Damage] > 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (e *Engine) canMove(values map[int]int, fromFirst, fromSecond, toFirst, toSecond int) bool {
+	if values[toFirst] != 0 || values[toSecond] != 0 {
+		return false
+	}
+	first, second := values[fromFirst] != 0, values[fromSecond] != 0
+	return (first || second) && (!first || e.Catalog.StatByID[toFirst] != nil) &&
+		(!second || e.Catalog.StatByID[toSecond] != nil)
+}
+
+func (e *Engine) dracoOptions(values map[int]int) []Draco {
+	var out []Draco
+	add := func(option Draco) {
+		if e.canConvert(&option, values) {
+			out = append(out, option)
+		}
+	}
+	for _, rune := range DracoRunes {
+		switch rune {
+		case DracoEbony:
+			add(Draco{Rune: rune})
+		case DracoIvory:
+			for _, from := range Elements {
+				for _, to := range Elements {
+					add(Draco{Rune: rune, From: from, To: to})
+				}
+			}
+		default:
+			for _, from := range Elements {
+				add(Draco{Rune: rune, From: from, To: DracoTargets[rune]})
+			}
+		}
+	}
+	return out
+}
+
+// DracoUnlocks lists the rolls the solver can try by sacrificing the lines
+// blocking a target element. Keep them separate from the best natural roll.
+func (e *Engine) DracoUnlocks(it *game.Item) []map[int]int {
+	if !CanTakeDraco(it) {
 		return nil
 	}
 	_, natural := naturalLines(it)
-	has := func(id int) bool { _, ok := natural[id]; return ok && id >= 0 }
-	positive := func(id int) bool { r, ok := natural[id]; return ok && id >= 0 && r.max > 0 }
-
-	var out []Draco
-	for _, key := range []string{DracoTurquoise, DracoEmerald, DracoCrimson, DracoOchre} {
-		target := DracoTargets[key]
-		to := ElementTable[target]
-		if has(to.Stat) || has(to.Damage) {
-			continue
+	occupied := func(first, second int) bool {
+		return natural[first].max != 0 || natural[second].max != 0
+	}
+	offense, defense := 0, 0
+	for _, name := range Elements {
+		el := ElementTable[name]
+		if name != "neutral" && occupied(el.Stat, el.Damage) {
+			offense++
 		}
-		for _, name := range Elements {
-			from := ElementTable[name]
-			if name == target || name == "neutral" || !(has(from.Stat) || has(from.Damage)) {
-				continue
-			}
-			out = append(out, Draco{Rune: key, From: name, To: target})
+		if occupied(el.ResFixed, el.ResPercent) {
+			defense++
 		}
 	}
-	for _, source := range Elements {
-		from := ElementTable[source]
-		if !(has(from.ResFixed) || has(from.ResPercent)) {
-			continue
-		}
-		for _, target := range Elements {
-			to := ElementTable[target]
-			if target == source || has(to.ResFixed) || has(to.ResPercent) {
+	var out []map[int]int
+	erase := func(first, second int) {
+		var lines map[int]int
+		for _, id := range []int{first, second} {
+			r := natural[id]
+			if r.max == 0 {
 				continue
 			}
-			out = append(out, Draco{Rune: DracoIvory, From: source, To: target})
+			if e.lineFloor(id, r.min) > 0 || e.lineCap(id, r.max) < 0 {
+				return
+			}
+			if lines == nil {
+				lines = map[int]int{}
+			}
+			lines[id] = 0
+		}
+		if len(lines) > 0 {
+			out = append(out, lines)
 		}
 	}
 	for _, name := range Elements {
 		el := ElementTable[name]
-		if positive(el.Stat) || positive(el.Damage) {
-			out = append(out, Draco{Rune: DracoEbony})
-			break
+		if name != "neutral" && offense > 1 {
+			erase(el.Stat, el.Damage)
+		}
+		if defense > 1 {
+			erase(el.ResFixed, el.ResPercent)
 		}
 	}
 	return out

@@ -984,3 +984,94 @@ func TestSolveLeavesForbiddenItemsOut(t *testing.T) {
 		}
 	}
 }
+
+func TestDracoSolverUsesEligibleItemsAndZeroedRolls(t *testing.T) {
+	ds := gametest.Dataset()
+	ds.Stats = append(ds.Stats, game.Stat{ID: game.StatAgility, Weight: 1}, game.Stat{ID: 91, Weight: 5})
+	const strengthRune = 904
+	ds.Runes = append(ds.Runes, game.Rune{ID: strengthRune, StatID: game.StatStrength, Value: 20, Density: 40})
+	const eligible, blocked = 601, 602
+	ds.Items = []game.Item{
+		game.Item{ID: eligible, Slot: game.SlotRing, Level: 67, Effects: []game.ItemEffect{
+			{Kind: game.EffectStat, StatID: game.StatStrength, Min: 40, Max: 50},
+			{Kind: game.EffectStat, StatID: 91, Min: 4, Max: 6},
+		}},
+		game.Item{ID: blocked, Slot: game.SlotBelt, Level: 183, SetID: 210, Effects: []game.ItemEffect{
+			{Kind: game.EffectStat, StatID: game.StatStrength, Min: 40, Max: 50},
+		}},
+	}
+	eng := engine.New(game.NewCatalog(ds))
+	for _, level := range []int{67, 183, 200} {
+		locked := map[string]int{"ring1": eligible}
+		if level >= 183 {
+			locked["belt"] = blocked
+		}
+		out, err := Solve(context.Background(), eng, Request{
+			Character: engine.Character{Level: level}, Locked: locked,
+			Maximize: []Weight{{StatID: game.StatAgility, Weight: 1}}, Forge: ForgeOptions{Draco: true, Transcendence: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := out.Solutions[0]
+		m := got.Mods["ring1"]
+		if !got.Feasible || m == nil || m.Draco == nil || m.Draco.Rune != engine.DracoEmerald ||
+			m.Lines[91] != 0 || m.Transcendence != strengthRune {
+			t.Errorf("level %d: strip Air damage, add the Strength rune, then convert to Agility: %+v", level, m)
+		}
+		if m := got.Mods["belt"]; m != nil && m.Draco != nil && got.Items["belt"] == blocked {
+			t.Errorf("level %d, the solver used a Dracorune on Boréale: %+v", level, m)
+		}
+	}
+}
+
+func TestSolverPrimordialOverlapUpdatesInEitherOrder(t *testing.T) {
+	ds := gametest.Dataset()
+	ds.Stats = append(ds.Stats, game.Stat{ID: game.StatCritical, Weight: 10})
+	const setID, dofusID = 1010, 739
+	ds.Items = append(ds.Items,
+		game.Item{ID: 601, Slot: game.SlotHat, SetID: setID, Level: 200},
+		game.Item{ID: 602, Slot: game.SlotCloak, SetID: setID, Level: 200},
+		game.Item{ID: dofusID, Slot: game.SlotDofus, Level: 200, Passive: &game.Passive{SpellID: 20120},
+			Effects: []game.ItemEffect{{Kind: game.EffectStat, StatID: game.StatCritical, Min: 10, Max: 10}}},
+	)
+	ds.Sets = append(ds.Sets, game.Set{ID: setID, ItemIDs: []int{601, 602}, Bonuses: [][]game.SetBonus{
+		nil, nil, {{EffectID: game.EffectEquipPassive, StatID: -1, Value: 20120}, {StatID: game.StatCritical, Value: 10}},
+	}})
+	eng := engine.New(game.NewCatalog(ds))
+	p, err := newProblem(eng, Request{Character: engine.Character{Level: 200}, Maximize: []Weight{{StatID: game.StatCritical, Weight: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(s *state, position string, id int) {
+		idx := game.PositionIndex(position)
+		if id == 0 {
+			s.set(idx, nil)
+			return
+		}
+		item := p.cat.ItemByID[id]
+		ordinal := -1
+		if item.SetID != 0 {
+			ordinal = p.cat.SetOrdinal[item.SetID]
+		}
+		s.set(idx, &cand{item: item, setOrd: ordinal, vec: p.cat.ItemVector[id]})
+	}
+	crit := p.cat.Idx(game.StatCritical)
+	for _, order := range [][]string{{"dofus1", "hat", "cloak"}, {"hat", "cloak", "dofus1"}} {
+		s := p.newState()
+		for _, position := range order {
+			put(s, position, map[string]int{"hat": 601, "cloak": 602, "dofus1": dofusID}[position])
+		}
+		if got := s.raw[crit]; got != 10 {
+			t.Fatalf("order %v: got %d Critical", order, got)
+		}
+		put(s, "dofus1", 0)
+		if got := s.raw[crit]; got != 10 {
+			t.Fatalf("set alone: %d Critical", got)
+		}
+		put(s, "cloak", 0)
+		if got := s.raw[crit]; got != 0 {
+			t.Fatalf("below two pieces: %d Critical", got)
+		}
+	}
+}

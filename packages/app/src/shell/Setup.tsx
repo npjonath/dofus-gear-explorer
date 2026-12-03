@@ -1,5 +1,5 @@
 import { Button } from "@ui-sdk/react/button"
-import { useStartUpdate } from "../api/queries"
+import { useStartUpdate, useSwitchDataChannel } from "../api/queries"
 import type { DataStatus } from "../api/types"
 import { useI18n } from "../i18n"
 import { usePlatform } from "../platform"
@@ -29,6 +29,7 @@ export function Offline() {
 export function Setup({ status }: { status: DataStatus }) {
   const { t } = useI18n()
   const update = useStartUpdate()
+  const change = useSwitchDataChannel()
   if (status.state !== "updating" && status.error) {
     return (
       <Stage title={t("setup.failed.title")}>
@@ -36,7 +37,10 @@ export function Setup({ status }: { status: DataStatus }) {
           {status.error}
         </p>
         <div>
-          <Button data-variant="solid" onClick={() => update.mutateAsync()}>
+          <Button data-variant="solid" disabled={change.isPending || update.isPending} onClick={() => {
+            if (status.targetChannel) change.mutate(status.targetChannel)
+            else update.mutate()
+          }}>
             {t("data.retry")}
           </Button>
         </div>

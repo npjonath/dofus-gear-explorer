@@ -4,6 +4,7 @@ package engine
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -313,7 +314,8 @@ type Result struct {
 	Forge map[string][]ForgedLine `json:"forge"`
 	// Runes holds, per position, the transcendence runes the item can take
 	// with its other forgemagic.
-	Runes map[string][]int `json:"runes"`
+	Runes        map[string][]int   `json:"runes"`
+	DracoOptions map[string][]Draco `json:"dracoOptions,omitempty"`
 	// ForgeWeight holds, per position, the weight the item's overs and exos
 	// use out of the 101 they share.
 	ForgeWeight map[string]float64 `json:"forgeWeight"`
@@ -321,13 +323,14 @@ type Result struct {
 	// stays valid, as the game lets both items be worn.
 	IgnoredExos []IgnoredExo `json:"ignoredExos"`
 	// Capped lists the stats that went over the game's cap.
-	Capped     []CappedStat      `json:"capped"`
-	Sets       []SetStatus       `json:"sets"`
-	SetBonuses int               `json:"setBonuses"`
-	Conditions []ConditionStatus `json:"conditions"`
-	Issues     []Issue           `json:"issues"`
-	Points     Points            `json:"points"`
-	Valid      bool              `json:"valid"`
+	Capped        []CappedStat      `json:"capped"`
+	Sets          []SetStatus       `json:"sets"`
+	PassiveSpells []int             `json:"-"`
+	SetBonuses    int               `json:"setBonuses"`
+	Conditions    []ConditionStatus `json:"conditions"`
+	Issues        []Issue           `json:"issues"`
+	Points        Points            `json:"points"`
+	Valid         bool              `json:"valid"`
 }
 
 // Evaluate computes the final stats of a build and checks its validity.
@@ -335,16 +338,17 @@ func (e *Engine) Evaluate(b Build, lang string) Result {
 	b.Normalize()
 	cat := e.Catalog
 	res := Result{
-		Level:       b.Level,
-		Stats:       make(map[int]int, e.n),
-		Forge:       map[string][]ForgedLine{},
-		Runes:       map[string][]int{},
-		ForgeWeight: map[string]float64{},
-		IgnoredExos: []IgnoredExo{},
-		Capped:      []CappedStat{},
-		Sets:        []SetStatus{},
-		Conditions:  []ConditionStatus{},
-		Issues:      []Issue{},
+		Level:        b.Level,
+		Stats:        make(map[int]int, e.n),
+		Forge:        map[string][]ForgedLine{},
+		Runes:        map[string][]int{},
+		DracoOptions: map[string][]Draco{},
+		ForgeWeight:  map[string]float64{},
+		IgnoredExos:  []IgnoredExo{},
+		Capped:       []CappedStat{},
+		Sets:         []SetStatus{},
+		Conditions:   []ConditionStatus{},
+		Issues:       []Issue{},
 	}
 
 	base := e.BaseVector(b.Character)
@@ -385,11 +389,14 @@ func (e *Engine) Evaluate(b Build, lang string) Result {
 			res.Issues = append(res.Issues, Issue{Code: IssueDuplicate, Position: pos.Key, ItemID: id})
 		}
 		seen[id] = pos.Key
+		if it.Passive != nil && it.Passive.SpellID > 0 {
+			res.PassiveSpells = append(res.PassiveSpells, it.Passive.SpellID)
+		}
 		items = append(items, worn{pos.Key, it})
 		vector := cat.ItemVector[id]
 		mods := b.Mods[pos.Key]
 		if ForgeableSlots[it.Slot] || !mods.Empty() {
-			forged := e.Forge(it, mods)
+			forged := e.ForgeWithDracoOptions(it, mods)
 			vector = forged.Vector
 			for _, code := range forged.Issues {
 				res.Issues = append(res.Issues, Issue{Code: code, Position: pos.Key, ItemID: id})
@@ -400,6 +407,7 @@ func (e *Engine) Evaluate(b Build, lang string) Result {
 			if ForgeableSlots[it.Slot] {
 				res.Forge[pos.Key] = forged.Lines
 				res.Runes[pos.Key] = append([]int{}, forged.Runes...)
+				res.DracoOptions[pos.Key] = append([]Draco{}, forged.DracoOptions...)
 				res.ForgeWeight[pos.Key] = math.Round(forged.Weight*10) / 10
 			}
 			for _, line := range forged.Lines {
@@ -464,12 +472,23 @@ func (e *Engine) Evaluate(b Build, lang string) Result {
 		for _, sv := range cat.SetBonusVector(setID, count) {
 			raw[sv.Index] += sv.Value
 		}
+		if shared, known := cat.PrimordialBySet[setID]; known && seen[shared.DofusID] != "" {
+			for _, sv := range shared.OverlapAt(count) {
+				raw[sv.Index] -= sv.Value
+			}
+		}
+		for _, bonus := range set.BonusAt(count) {
+			if spellID := bonus.PassiveSpell(); spellID > 0 && !slices.Contains(res.PassiveSpells, spellID) {
+				res.PassiveSpells = append(res.PassiveSpells, spellID)
+			}
+		}
 		status := SetStatus{
 			ID: setID, Name: set.Name.Get(lang), Count: count, Size: len(set.ItemIDs),
 			Bonuses: e.SetBonusLines(set, count, lang),
 		}
 		res.Sets = append(res.Sets, status)
 	}
+	sort.Ints(res.PassiveSpells)
 
 	totals := make([]int32, e.n)
 	e.Derive(b.Level, raw, totals)
@@ -518,14 +537,14 @@ func (e *Engine) Evaluate(b Build, lang string) Result {
 // SetBonusLines renders the bonus a set grants for a number of worn items.
 func (e *Engine) SetBonusLines(set *game.Set, count int, lang string) []EffectLine {
 	lines := []EffectLine{}
-	if count < 0 || len(set.Bonuses) == 0 {
-		return lines
-	}
-	if count >= len(set.Bonuses) {
-		count = len(set.Bonuses) - 1
-	}
-	for _, b := range set.Bonuses[count] {
+	for _, b := range set.BonusAt(count) {
 		text := ""
+		if id := b.PassiveSpell(); id != 0 {
+			if spell := e.Catalog.SpellByID[id]; spell != nil {
+				lines = append(lines, EffectLine{StatID: -1, Text: spell.Name.Get(lang)})
+			}
+			continue
+		}
 		if def := e.Catalog.EffectByID[b.EffectID]; def != nil {
 			text = game.RenderEffect(def.Template.Get(lang), b.Value, b.Value)
 		}
