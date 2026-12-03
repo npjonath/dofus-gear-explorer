@@ -36,7 +36,7 @@ func TestLangsMissing(t *testing.T) {
 	}
 	for _, c := range cases {
 		u := New(st, nil, Options{Langs: c.langs}, log, nil)
-		if got := u.langsMissing(context.Background(), c.version); got != c.want {
+		if got := u.langsMissing(context.Background(), u.active, c.version); got != c.want {
 			t.Errorf("langs %v, version %s: langsMissing = %v, want %v", c.langs, c.version, got, c.want)
 		}
 	}

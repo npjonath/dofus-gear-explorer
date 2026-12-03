@@ -3,8 +3,10 @@
 package httpapi
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -24,25 +26,33 @@ import (
 )
 
 type Server struct {
+	creatures atomic.Pointer[creaturePack]
+	updater   *updater.Updater
+	log       *slog.Logger
+	data      atomic.Pointer[catalogue]
+	access    Access
+	webDir    string
+}
+
+// Every request reads stats, search rows and images from the same catalogue.
+type catalogue struct {
+	engine  *engine.Engine
 	store   *store.Store
-	updater *updater.Updater
-	log     *slog.Logger
-	// engine is swapped atomically when a new release is imported.
-	engine  atomic.Pointer[engine.Engine]
-	access  Access
-	webDir  string
+	dir     string
+	key     string
 	results results
 }
 
-func New(st *store.Store, log *slog.Logger, access Access, webDir string) *Server {
-	return &Server{store: st, log: log, access: access, webDir: webDir}
+func New(log *slog.Logger, access Access, webDir string) *Server {
+	return &Server{log: log, access: access, webDir: webDir}
 }
 
 func (s *Server) SetUpdater(u *updater.Updater) { s.updater = u }
 
 // SetDataset makes a freshly imported dataset the one being served.
-func (s *Server) SetDataset(ds *game.Dataset) {
-	s.engine.Store(engine.New(game.NewCatalog(ds)))
+func (s *Server) SetDataset(ds *game.Dataset, st *store.Store, dir string) {
+	hash := sha256.Sum256([]byte(dir + "\x00" + ds.Version))
+	s.data.Store(&catalogue{engine: engine.New(game.NewCatalog(ds)), store: st, dir: dir, key: fmt.Sprintf("%x", hash[:12])})
 	s.log.Info("dataset loaded", "version", ds.Version, "items", len(ds.Items), "sets", len(ds.Sets))
 }
 
@@ -54,15 +64,23 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/data/status", s.handleStatus)
 	mux.HandleFunc("POST /api/data/check", s.handleCheck)
 	mux.HandleFunc("POST /api/data/update", s.handleUpdate)
+	mux.HandleFunc("POST /api/data/channel", s.handleChannel)
 	mux.HandleFunc("GET /api/meta", s.withData(s.handleMeta))
-	mux.HandleFunc("GET /api/items", s.withData(s.handleItems))
+	mux.HandleFunc("GET /api/items", s.withCatalogue(s.handleItems))
 	mux.HandleFunc("GET /api/items/{id}", s.withData(s.handleItem))
 	mux.HandleFunc("GET /api/sets/{id}", s.withData(s.handleSet))
 	mux.HandleFunc("POST /api/builds/evaluate", s.withData(s.handleEvaluate))
 	mux.HandleFunc("POST /api/builds/damage", s.withData(s.handleDamage))
-	mux.HandleFunc("POST /api/solver/search", s.withData(s.handleSolve))
+	mux.HandleFunc("POST /api/solver/search", s.withCatalogue(s.handleSolve))
 	mux.HandleFunc("GET /api/solver/results/{id}", s.handleResults)
+	mux.HandleFunc("POST /api/fight", s.withCatalogue(s.handleFight))
+	mux.HandleFunc("POST /api/fight/aim", s.withCatalogue(s.handleFightAim))
+	mux.HandleFunc("GET /api/fight/book", s.withData(s.handleFightBook))
+	mux.HandleFunc("GET /api/fight/assets", s.handleFightAssets)
+	mux.HandleFunc("GET /fight-assets/{path...}", s.serveFightAsset)
 	mux.HandleFunc("GET /images/items/{file}", s.handleIcon)
+	mux.HandleFunc("GET /images/spells/{file}", s.handleIcon)
+	mux.HandleFunc("GET /images/breeds/{file}", s.handleIcon)
 	if s.webDir != "" {
 		mux.Handle("/", spaHandler(s.webDir))
 	}
@@ -99,12 +117,19 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 type dataHandler func(w http.ResponseWriter, r *http.Request, eng *engine.Engine, lang string)
 
 func (s *Server) withData(h dataHandler) http.HandlerFunc {
+	return s.withCatalogue(func(w http.ResponseWriter, r *http.Request, data *catalogue, lang string) {
+		h(w, r, data.engine, lang)
+	})
+}
+
+func (s *Server) withCatalogue(h func(http.ResponseWriter, *http.Request, *catalogue, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		eng := s.engine.Load()
-		if eng == nil {
+		data := s.data.Load()
+		if data == nil {
 			writeError(w, http.StatusServiceUnavailable, "data_not_ready", "Game data has not been imported yet.")
 			return
 		}
+		eng := data.engine
 		lang := r.URL.Query().Get("lang")
 		known := false
 		for _, l := range eng.Catalog.Languages {
@@ -118,7 +143,7 @@ func (s *Server) withData(h dataHandler) http.HandlerFunc {
 				lang = eng.Catalog.Languages[0]
 			}
 		}
-		h(w, r, eng, lang)
+		h(w, r, data, lang)
 	}
 }
 
@@ -152,17 +177,62 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, s.updater.Status())
 }
 
+func (s *Server) handleChannel(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Channel string `json:"channel"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_channel", "Expected a data channel.")
+		return
+	}
+	if err := s.updater.StartSwitch(req.Channel); err != nil {
+		switch {
+		case errors.Is(err, updater.ErrChannel):
+			writeError(w, http.StatusBadRequest, "invalid_channel", err.Error())
+		case errors.Is(err, updater.ErrBusy):
+			writeError(w, http.StatusConflict, "update_busy", err.Error())
+		default:
+			writeError(w, http.StatusServiceUnavailable, "switch_failed", err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusAccepted, s.updater.Status())
+}
+
 func (s *Server) handleIcon(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("file")
 	id, err := strconv.Atoi(strings.TrimSuffix(name, ".png"))
-	if err != nil || !strings.HasSuffix(name, ".png") {
+	data := s.data.Load()
+	if err != nil || !strings.HasSuffix(name, ".png") || data == nil {
 		http.NotFound(w, r)
 		return
 	}
-	// Icons change when a release or another icon size is imported: the
-	// browser keeps them but asks each time whether they are still current.
+	kind := "items"
+	switch {
+	case strings.HasPrefix(r.URL.Path, "/images/spells/"):
+		kind = "spells"
+	case strings.HasPrefix(r.URL.Path, "/images/breeds/"):
+		// A class is drawn by its first portrait.
+		kind, id = "breeds", id*10
+	}
+	file, err := os.Open(filepath.Join(data.dir, "images", kind, strconv.Itoa(id)+".png"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+	// An icon ID can refer to a different image on the other channel.
 	w.Header().Set("Cache-Control", "no-cache")
-	http.ServeFile(w, r, filepath.Join(s.updater.ImagesDir(), strconv.Itoa(id)+".png"))
+	w.Header().Set("ETag", fmt.Sprintf(`"%s-%x-%x"`, data.key, info.ModTime().UnixNano(), info.Size()))
+	if r.Header.Get("If-None-Match") == "" {
+		r.Header.Del("If-Modified-Since")
+	}
+	http.ServeContent(w, r, name, info.ModTime(), file)
 }
 
 type statDTO struct {
@@ -369,20 +439,21 @@ type setRefDTO struct {
 }
 
 type itemDTO struct {
-	ID          int              `json:"id"`
-	Name        string           `json:"name"`
-	Level       int              `json:"level"`
-	TypeID      int              `json:"typeId"`
-	TypeName    string           `json:"typeName"`
-	Slot        string           `json:"slot"`
-	Image       string           `json:"image"`
-	Set         *setRefDTO       `json:"set"`
-	Effects     []effectDTO      `json:"effects"`
-	Condition   string           `json:"condition"`
-	Weapon      *game.WeaponInfo `json:"weapon"`
-	Passive     *passiveDTO      `json:"passive"`
-	Forgeable   bool             `json:"forgeable"`
-	Description string           `json:"description,omitempty"`
+	ID           int              `json:"id"`
+	Name         string           `json:"name"`
+	Level        int              `json:"level"`
+	TypeID       int              `json:"typeId"`
+	TypeName     string           `json:"typeName"`
+	Slot         string           `json:"slot"`
+	Image        string           `json:"image"`
+	Set          *setRefDTO       `json:"set"`
+	Effects      []effectDTO      `json:"effects"`
+	Condition    string           `json:"condition"`
+	Weapon       *game.WeaponInfo `json:"weapon"`
+	Passive      *passiveDTO      `json:"passive"`
+	Forgeable    bool             `json:"forgeable"`
+	DracoBlocked bool             `json:"dracoBlocked,omitempty"`
+	Description  string           `json:"description,omitempty"`
 }
 
 type passiveDTO struct {
@@ -400,8 +471,9 @@ func toItemDTO(eng *engine.Engine, it *game.Item, lang string, withDescription b
 		ID: it.ID, Name: it.Name.Get(lang), Level: it.Level, TypeID: it.TypeID,
 		Slot: string(it.Slot), Image: "/images/items/" + strconv.Itoa(it.IconID) + ".png" + iconQuery,
 		Effects: make([]effectDTO, 0, len(it.Effects)), Weapon: it.Weapon,
-		Condition: eng.Criteria(it.ID).Text(cat, lang),
-		Forgeable: engine.ForgeableSlots[it.Slot],
+		Condition:    eng.Criteria(it.ID).Text(cat, lang),
+		Forgeable:    engine.ForgeableSlots[it.Slot],
+		DracoBlocked: engine.ForgeableSlots[it.Slot] && !engine.CanTakeDraco(it),
 	}
 	if it.Passive != nil {
 		dto.Passive = &passiveDTO{Name: it.Passive.Name.Get(lang), Description: it.Passive.Description.Get(lang)}
@@ -443,7 +515,8 @@ func intList(raw string) []int {
 	return out
 }
 
-func (s *Server) handleItems(w http.ResponseWriter, r *http.Request, eng *engine.Engine, lang string) {
+func (s *Server) handleItems(w http.ResponseWriter, r *http.Request, data *catalogue, lang string) {
+	eng := data.engine
 	q := r.URL.Query()
 	cat := eng.Catalog
 
@@ -504,7 +577,7 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request, eng *engine
 		query.Stats = append(query.Stats, store.StatFilter{StatID: id, Op: parts[1], Value: value})
 	}
 
-	ids, total, err := s.store.QueryItems(r.Context(), query)
+	ids, total, err := data.store.QueryItems(r.Context(), query)
 	if err != nil {
 		s.log.Error("item query failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "query_failed", "The item search failed.")
@@ -669,7 +742,8 @@ type solutionDTO struct {
 	Evaluation evaluationDTO `json:"evaluation"`
 }
 
-func (s *Server) handleSolve(w http.ResponseWriter, r *http.Request, eng *engine.Engine, lang string) {
+func (s *Server) handleSolve(w http.ResponseWriter, r *http.Request, data *catalogue, lang string) {
+	eng := data.engine
 	var req solver.Request
 	if !decodeBody(w, r, &req) {
 		return
@@ -734,7 +808,7 @@ func (s *Server) handleSolve(w http.ResponseWriter, r *http.Request, eng *engine
 		"explored", resp.Explored, "elapsed", time.Since(started).Round(time.Millisecond))
 	// The first page goes with the answer; the others are asked for by id.
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":         s.results.put(solutions),
+		"id":         data.results.put(solutions),
 		"solutions":  page(solutions, 0, limit),
 		"total":      len(solutions),
 		"feasible":   feasible,
