@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/bits"
 	"math/rand/v2"
@@ -250,7 +251,7 @@ type ForgeOptions struct {
 	Exos []int `json:"exos"`
 	// Transcendence lets every forgeable item take a rune.
 	Transcendence bool `json:"transcendence"`
-	// Draco lets every forgeable item take its best dracorune (update 3.8).
+	// Draco allows the solver to use Dracorunes on eligible items.
 	Draco bool `json:"draco"`
 	// RaiseCritical lets an item whose Critical line is negative have that
 	// line forged up to what forgemagic allows, instead of a rune.
@@ -1205,33 +1206,48 @@ pick:
 	}
 	p.unplaced = unplaced
 
-	// runes are the transcendence runes worth something for this search,
-	// best first. Which of them an item can take depends on its lines.
+	// Include a source-stat rune when its contribution can become useful
+	// through a Dracorune. Its actual destination is checked per variant.
+	runeRelevance := func(statID int) float64 {
+		if idx := cat.Idx(statID); idx >= 0 {
+			return relevance[idx]
+		}
+		return 0
+	}
+	conversionRelevance := map[int]float64{}
+	if req.Forge.Draco && req.Forge.Transcendence {
+		for _, fromName := range engine.Elements {
+			from := engine.ElementTable[fromName]
+			for _, toName := range engine.Elements {
+				to := engine.ElementTable[toName]
+				if fromName != "neutral" && toName != "neutral" {
+					conversionRelevance[from.Stat] = max(conversionRelevance[from.Stat], runeRelevance(to.Stat), .7*runeRelevance(game.StatPower))
+					conversionRelevance[from.Damage] = max(conversionRelevance[from.Damage], runeRelevance(to.Damage))
+				}
+				conversionRelevance[from.Damage] = max(conversionRelevance[from.Damage], .7*runeRelevance(game.StatDamage))
+				conversionRelevance[from.ResFixed] = max(conversionRelevance[from.ResFixed], runeRelevance(to.ResFixed))
+				conversionRelevance[from.ResPercent] = max(conversionRelevance[from.ResPercent], runeRelevance(to.ResPercent))
+			}
+		}
+	}
 	type runeChoice struct {
 		id      int
 		utility float64
 	}
-	var runes []runeChoice
+	// The strongest fitting rune per characteristic is tried on the roll.
+	runesByStat := map[int][]runeChoice{}
 	if req.Forge.Transcendence {
-		for i := range cat.Runes {
-			rn := &cat.Runes[i]
-			idx := cat.Idx(rn.StatID)
-			if idx < 0 {
-				continue
-			}
-			if u := relevance[idx] * float64(rn.Value); u > 0 {
-				runes = append(runes, runeChoice{rn.ID, u})
+		for _, rune := range cat.Runes {
+			utility := runeRelevance(rune.StatID) * float64(rune.Value)
+			if utility > 0 || conversionRelevance[rune.StatID] > 0 {
+				runesByStat[rune.StatID] = append(runesByStat[rune.StatID], runeChoice{rune.ID, utility})
 			}
 		}
-		sort.SliceStable(runes, func(a, b int) bool { return runes[a].utility > runes[b].utility })
-	}
-
-	// runesByStat lists, per stat worth something here, its runes from the
-	// strongest down: an item takes the strongest one its line has room for.
-	runesByStat := map[int][]runeChoice{}
-	for _, choice := range runes {
-		statID := cat.RuneByID[choice.id].StatID
-		runesByStat[statID] = append(runesByStat[statID], choice)
+		for _, choices := range runesByStat {
+			sort.SliceStable(choices, func(a, b int) bool {
+				return cat.RuneByID[choices[a].id].Value > cat.RuneByID[choices[b].id].Value
+			})
+		}
 	}
 	runeStats := make([]int, 0, len(runesByStat))
 	for statID := range runesByStat {
@@ -1283,6 +1299,16 @@ pick:
 			if len(forged.Issues) != 0 {
 				return
 			}
+			if mods.Draco != nil && mods.Transcendence != 0 {
+				for _, line := range forged.Lines {
+					if idx := cat.Idx(line.StatID); idx >= 0 {
+						runeUtility += relevance[idx] * float64(line.Rune)
+					}
+				}
+				if runeUtility <= 0 {
+					return
+				}
+			}
 			cost := 0.0
 			if mods.Transcendence != 0 {
 				cost += forgeCost
@@ -1299,39 +1325,76 @@ pick:
 				hosts: hostsExos(mods), cost: cost,
 			})
 		}
-		dracos := []*engine.Draco{nil}
-		if req.Forge.Draco {
-			for _, option := range eng.DracoOptions(it) {
-				draco := option
-				dracos = append(dracos, &draco)
+		useDraco := req.Forge.Draco && engine.CanTakeDraco(it)
+		forge := eng.Forge
+		if useDraco {
+			forge = eng.ForgeWithDracoOptions
+		}
+		base := forge(it, nil)
+		addDracos := func(mods engine.ItemMods, options []engine.Draco, skip []engine.Draco) {
+			for _, option := range options {
+				if slices.Contains(skip, option) {
+					continue
+				}
+				with := mods
+				with.Draco = &option
+				add(with, 0)
 			}
 		}
-		for _, draco := range dracos {
-			forged := eng.Forge(it, &engine.ItemMods{Draco: draco})
-			if len(forged.Issues) != 0 {
-				continue
-			}
-			if draco != nil {
-				add(engine.ItemMods{Draco: draco}, 0)
-			}
+
+		addRunes := func(mods engine.ItemMods, before engine.Forged, onlyUnlocked []engine.Draco, allowPlain bool) {
 			for _, statID := range runeStats {
-				for _, choice := range runesByStat[statID] {
-					if slices.Contains(forged.Runes, choice.id) {
-						add(engine.ItemMods{Draco: draco, Transcendence: choice.id}, choice.utility)
-						break
-					}
+				if !useDraco && runeRelevance(statID) <= 0 {
+					continue
 				}
-			}
-			// A negative Critical line forged up to its cap: an over, so
-			// the item takes no rune.
-			if req.Forge.RaiseCritical {
-				for _, line := range forged.Lines {
-					if line.StatID == game.StatCritical && line.Natural && line.Max < 0 && line.Cap > line.Max {
-						add(engine.ItemMods{Draco: draco, Lines: map[int]int{game.StatCritical: line.Cap}}, 0)
+				for _, choice := range runesByStat[statID] {
+					if !slices.Contains(before.Runes, choice.id) {
+						continue
 					}
+					with := mods
+					with.Transcendence = choice.id
+					if allowPlain && choice.utility > 0 {
+						add(with, choice.utility)
+					}
+					if useDraco {
+						addDracos(with, forge(it, &with).DracoOptions, onlyUnlocked)
+					}
+					break
 				}
 			}
 		}
+		addDracos(engine.ItemMods{}, base.DracoOptions, nil)
+		addRunes(engine.ItemMods{}, base, nil, true)
+		// Raising a Critical malus is an over, so it cannot accompany a
+		// transcendence. It can accompany a Dracorune.
+		critical := map[int]int(nil)
+		if req.Forge.RaiseCritical {
+			for _, line := range base.Lines {
+				if line.StatID == game.StatCritical && line.Natural && line.Max < 0 && line.Cap > line.Max {
+					critical = map[int]int{game.StatCritical: line.Cap}
+					mods := engine.ItemMods{Lines: critical}
+					add(mods, 0)
+					addDracos(mods, base.DracoOptions, nil)
+				}
+			}
+		}
+		if useDraco {
+			for _, lines := range eng.DracoUnlocks(it) {
+				mods := engine.ItemMods{Lines: lines}
+				before := forge(it, &mods)
+				if len(before.Issues) != 0 {
+					continue
+				}
+				addDracos(mods, before.DracoOptions, base.DracoOptions)
+				addRunes(mods, before, base.DracoOptions, false)
+				if critical != nil {
+					raised := maps.Clone(lines)
+					raised[game.StatCritical] = critical[game.StatCritical]
+					addDracos(engine.ItemMods{Lines: raised}, before.DracoOptions, base.DracoOptions)
+				}
+			}
+		}
+
 		if len(variants) == 1 {
 			return plain
 		}
@@ -1686,6 +1749,10 @@ func (s *state) bump(c *cand, delta int16) {
 	setID := c.item.SetID
 	count := s.setCount[c.setOrd]
 	s.applyVec(s.p.cat.SetBonusVector(setID, int(count)), -1)
+	if shared, ok := s.p.cat.PrimordialBySet[setID]; ok && s.wears(shared.DofusID) {
+		s.applyVec(shared.OverlapAt(int(count)), 1)
+		s.applyVec(shared.OverlapAt(int(count+delta)), -1)
+	}
 	if count > 1 {
 		s.setBonuses -= int(count) - 1
 	}
@@ -1697,6 +1764,22 @@ func (s *state) bump(c *cand, delta int16) {
 	}
 }
 
+func (s *state) wears(itemID int) bool {
+	for _, c := range s.cur {
+		if c != nil && c.item.ID == itemID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *state) adjustDofusOverlap(itemID int, sign int32) {
+	for _, setID := range s.p.cat.PrimordialSetsByDofus[itemID] {
+		count := s.setCount[s.p.cat.SetOrdinal[setID]]
+		s.applyVec(s.p.cat.PrimordialBySet[setID].OverlapAt(int(count)), sign)
+	}
+}
+
 // set puts a candidate at a position without scoring the result.
 func (s *state) set(pos int, c *cand) {
 	old := s.cur[pos]
@@ -1705,11 +1788,14 @@ func (s *state) set(pos int, c *cand) {
 	}
 	if old != nil {
 		s.applyVec(old.vec, -1)
+		s.adjustDofusOverlap(old.item.ID, 1)
 		s.bump(old, -1)
 	}
+	s.cur[pos] = nil
 	if c != nil {
 		s.applyVec(c.vec, 1)
 		s.bump(c, 1)
+		s.adjustDofusOverlap(c.item.ID, -1)
 	}
 	s.cur[pos] = c
 }

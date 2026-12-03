@@ -133,8 +133,6 @@ type rawSpellHead = rawSpell
 
 // Game ids the importer relies on.
 const (
-	// effectPassive attaches a spell to an item: a Dofus or legendary passive.
-	effectPassive = 1175
 	// typeTranscendenceRune is the item type of transcendence runes.
 	typeTranscendenceRune = 211
 	// effectRuneDensity carries, on a transcendence rune, the weight the rune
@@ -527,7 +525,7 @@ func Parse(dir, version string, langs []string) (*game.Dataset, error) {
 			if !ok {
 				continue
 			}
-			if inst.ActionID == effectPassive {
+			if inst.ActionID == game.EffectEquipPassive {
 				if sp, ok := spellByID[inst.DiceNum]; ok && item.Passive == nil {
 					item.Passive = &game.Passive{Name: game.Texts{}, Description: game.Texts{}, SpellID: sp.ID}
 					passiveSpells[item.Passive] = sp
@@ -592,10 +590,6 @@ func Parse(dir, version string, langs []string) (*game.Dataset, error) {
 			passives = append(passives, it.Passive.SpellID)
 		}
 	}
-	ds.Breeds, ds.Spells, startTypes, err = parseSpells(dir, rawSpells, effectByID, passives, want)
-	if err != nil {
-		return nil, err
-	}
 	for _, id := range game.AttackStats {
 		if _, known := charByID[id]; known {
 			usedStats[id] = true
@@ -631,6 +625,15 @@ func Parse(dir, version string, langs []string) (*game.Dataset, error) {
 				if !ok {
 					continue
 				}
+				if inst.ActionID == game.EffectEquipPassive {
+					if _, ok := spellByID[inst.DiceNum]; ok {
+						set.Bonuses[i+1] = append(set.Bonuses[i+1], game.SetBonus{
+							EffectID: inst.ActionID, StatID: -1, Value: inst.DiceNum,
+						})
+						passives = append(passives, inst.DiceNum)
+					}
+					continue
+				}
 				def, ok := effectByID[inst.ActionID]
 				if !ok {
 					continue
@@ -657,6 +660,10 @@ func Parse(dir, version string, langs []string) (*game.Dataset, error) {
 		ds.Sets = append(ds.Sets, set)
 	}
 	sort.Slice(ds.Sets, func(a, b int) bool { return ds.Sets[a].ID < ds.Sets[b].ID })
+	ds.Breeds, ds.Spells, startTypes, err = parseSpells(dir, rawSpells, effectByID, passives, want)
+	if err != nil {
+		return nil, err
+	}
 
 	// Items may point at sets that were dropped (cosmetic or single-item).
 	keptSets := map[int]bool{}

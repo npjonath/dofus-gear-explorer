@@ -166,6 +166,7 @@ export interface Item {
   weapon: WeaponInfo | null
   passive: Passive | null
   forgeable: boolean
+  dracoBlocked?: boolean
   description?: string
 }
 
@@ -427,6 +428,7 @@ export interface Issue {
     | "forge_weight"
     | "forge_transcendence"
     | "forge_draco"
+    | "forge_draco_set"
   position?: string
   itemId?: number
 }
@@ -437,6 +439,7 @@ export interface Evaluation {
   forge: Record<string, ForgedLine[]>
   /** Per position, the transcendence runes the item can take as it stands. */
   runes: Record<string, number[]>
+  dracoOptions?: Record<string, Draco[]>
   /** Per position, the weight the item's overs and exos use out of the 101 they share. */
   forgeWeight: Record<string, number>
   /** Stats whose sum went over the game's cap: `raw - max` points are lost. */

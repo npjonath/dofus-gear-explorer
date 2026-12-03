@@ -46,7 +46,7 @@ Data comes straight from the game files, as published by doduda in the dofusdude
 - Stats use best rolls of each item; set bonuses and equip conditions are taken into account.
 - Forgemagic (user request, 2026-11-16): the player can put overs, exos, a transcendence rune and a dracorune on the items of a stuff to see what it would give, in the builder and in the search. It is explicitly not a forgemagic simulator: no success odds, no leftover weight.
 - Dracorunes from update 3.8 are included before the update is released, from the devblog's rules.
-- Transcendence runes follow the game's rule (user rule, 2026-11-16): an item with no over and no exo, and the weight of the line plus the density of the rune (40, 60 or 80, read from the game data) within 101. The rule is judged on the lines as they stand, dracorune included. The 101 threshold is the user's; one guide says 100.
+- Transcendence runes follow the game's rule (user rule, 2026-11-16): an item with no over and no exo, and the weight of the line plus the density of the rune (40, 60 or 80, read from the game data) within 101. The rule uses the actual roll before the Dracorune is applied. The 101 threshold is the user's; one guide says 100.
 - Passive effects of Dofus, prysmaradites and legendary items are displayed (user request); they are not counted in the stats.
 - An item card can apply its item to a stuff the player picks in a dialog ("Appliquer à…"), replacing what holds its place, with the forgemagic the search gave it (user requests).
 - The search can be told items every stuff must wear, wherever they fit (user request); they come before the items kept from the current stuff.

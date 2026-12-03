@@ -2,6 +2,7 @@ package engine
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 
 	"dofusdb/api/internal/game"
@@ -148,7 +149,7 @@ func TestForgeRejectsWhatTheGameForbids(t *testing.T) {
 		want string
 	}{
 		{"over above 101 of weight", ItemMods{Lines: map[int]int{game.StatVitality: 506}}, ForgeIssueLine},
-		{"below the worst roll", ItemMods{Lines: map[int]int{game.StatStrength: 10}}, ForgeIssueLine},
+		{"positive line below zero", ItemMods{Lines: map[int]int{game.StatStrength: -1}}, ForgeIssueLine},
 		{"line the item does not have", ItemMods{Lines: map[int]int{game.StatWisdom: 20}}, ForgeIssueLine},
 		{"exo of a natural stat", ItemMods{Exos: []Exo{{StatID: game.StatStrength, Value: 5}}}, ForgeIssueExo},
 		{"exo above its cap", ItemMods{Exos: []Exo{{StatID: game.StatAP, Value: 2}}}, ForgeIssueExo},
@@ -163,7 +164,7 @@ func TestForgeRejectsWhatTheGameForbids(t *testing.T) {
 		{"transcendence with an exo", ItemMods{Exos: []Exo{{StatID: game.StatAP, Value: 1}}, Transcendence: runeTaAirID}, ForgeIssueTranscendence},
 		{"transcendence with an over", ItemMods{Lines: map[int]int{game.StatStrength: 71}, Transcendence: runeTaAirID}, ForgeIssueTranscendence},
 		{"transcendence too heavy for its line", ItemMods{Transcendence: runeVitID}, ForgeIssueTranscendence},
-		{"transcendence too heavy for a converted line", ItemMods{Draco: &Draco{Rune: DracoEmerald, From: "earth"}, Transcendence: runeAirID}, ForgeIssueTranscendence},
+		{"transcendence adds a blocking element", ItemMods{Draco: &Draco{Rune: DracoEmerald, From: "earth"}, Transcendence: runeAirID}, ForgeIssueDraco},
 		{"unknown rune", ItemMods{Transcendence: 1}, ForgeIssueTranscendence},
 		{"dracorune to an element already there", ItemMods{Draco: &Draco{Rune: DracoCrimson, From: "earth"}}, ForgeIssueDraco},
 		{"dracorune from an absent element", ItemMods{Draco: &Draco{Rune: DracoEmerald, From: "water"}}, ForgeIssueDraco},
@@ -211,16 +212,22 @@ func TestForgeTranscendence(t *testing.T) {
 		t.Errorf("Rata Do Air: %+v, issues %v", l, forged.Issues)
 	}
 
-	// A dracorune turns 10 Earth damage into 10 Air damage, weight 50: only
-	// the light rune still fits, and the line shows both.
+	// Draconizing terminates ordinary FM. An earlier Vitality rune remains
+	// on the item, independently of the elemental conversion.
 	emerald := &Draco{Rune: DracoEmerald, From: "earth"}
 	forged = eng.Forge(cloak, &ItemMods{Draco: emerald})
-	if !reflect.DeepEqual(forged.Runes, []int{runeTaVitID, runeTaAirID}) {
+	if len(forged.Runes) != 0 {
 		t.Errorf("runes after the dracorune = %v", forged.Runes)
 	}
-	forged = eng.Forge(cloak, &ItemMods{Draco: emerald, Transcendence: runeTaAirID})
+	forged = eng.Forge(cloak, &ItemMods{Draco: emerald, Transcendence: runeTaVitID})
+	if l := lineOf(forged, game.StatVitality); len(forged.Issues) != 0 || l.Value != 350 || l.Rune != 50 {
+		t.Errorf("dracorune and Ta Vi: %+v, issues %v", l, forged.Issues)
+	}
+	const earthRune = 904
+	eng.Catalog.RuneByID[earthRune] = &game.Rune{ID: earthRune, StatID: statEarthDamage, Value: 2, Density: 40}
+	forged = eng.Forge(cloak, &ItemMods{Draco: emerald, Transcendence: earthRune})
 	if l := lineOf(forged, statAirDamage); len(forged.Issues) != 0 || l.Value != 12 || l.Rune != 2 || l.Origin != OriginDraco {
-		t.Errorf("dracorune and Ta Do Air: %+v, issues %v", l, forged.Issues)
+		t.Errorf("the Dracorune must convert the earlier Earth rune too: %+v, issues %v", l, forged.Issues)
 	}
 
 	// An item with an exo takes no rune at all.
@@ -286,7 +293,7 @@ func TestDracorunes(t *testing.T) {
 
 func TestDracoOptions(t *testing.T) {
 	eng := forgeEngine()
-	options := eng.DracoOptions(eng.Catalog.ItemByID[cloakID])
+	options := eng.ForgeWithDracoOptions(eng.Catalog.ItemByID[cloakID], nil).DracoOptions
 	count := map[string]int{}
 	for _, option := range options {
 		count[option.Rune]++
@@ -300,7 +307,7 @@ func TestDracoOptions(t *testing.T) {
 	if !reflect.DeepEqual(count, want) {
 		t.Errorf("options per rune = %v, want %v", count, want)
 	}
-	if got := eng.DracoOptions(eng.Catalog.ItemByID[50]); got != nil {
+	if got := eng.ForgeWithDracoOptions(eng.Catalog.ItemByID[50], nil).DracoOptions; got != nil {
 		t.Errorf("a trophy has no dracorune option, got %v", got)
 	}
 }
@@ -436,5 +443,93 @@ func TestForgeNegativeLines(t *testing.T) {
 	both := eng.Forge(boots, &ItemMods{Lines: map[int]int{game.StatCritical: -1}, Transcendence: runeDoCri})
 	if !reflect.DeepEqual(both.Issues, []string{ForgeIssueTranscendence}) {
 		t.Errorf("over and rune: %v", both.Issues)
+	}
+}
+
+func TestDracorunesUseTheRealRoll(t *testing.T) {
+	eng := forgeEngine()
+	item := *eng.Catalog.ItemByID[cloakID]
+	item.Effects = append(append([]game.ItemEffect{}, item.Effects...), game.ItemEffect{
+		Kind: game.EffectStat, StatID: statAirDamage, Min: 4, Max: 6,
+	})
+	emerald := &Draco{Rune: DracoEmerald, From: "earth", To: "air"}
+	base := eng.ForgeWithDracoOptions(&item, &ItemMods{Draco: emerald})
+	if !reflect.DeepEqual(base.Issues, []string{ForgeIssueDraco}) || forgedValues(base)[statAirDamage] != 6 {
+		t.Fatalf("the existing Air damage must block conversion: %+v", base)
+	}
+	withRemoval := eng.ForgeWithDracoOptions(&item, &ItemMods{Lines: map[int]int{statAirDamage: 0}, Draco: emerald})
+	values := forgedValues(withRemoval)
+	if len(withRemoval.Issues) != 0 || !slices.Contains(withRemoval.DracoOptions, *emerald) ||
+		values[statAgility] != 70 || values[statAirDamage] != 10 || values[game.StatStrength] != 0 {
+		t.Fatalf("the zero roll frees the target element: %+v", withRemoval)
+	}
+
+	// An exo is an actual line too. It can supply or block a conversion.
+	cloak := eng.Catalog.ItemByID[cloakID]
+	fire := &Draco{Rune: DracoCrimson, From: "air", To: "fire"}
+	converted := eng.Forge(cloak, &ItemMods{
+		Lines: map[int]int{game.StatIntel: 0},
+		Exos:  []Exo{{StatID: statAgility, Value: 12}}, Draco: fire,
+	})
+	if len(converted.Issues) != 0 || forgedValues(converted)[game.StatIntel] != 12 {
+		t.Fatalf("Agility exo converted to Intelligence: %+v", converted)
+	}
+}
+
+func TestDracoruneExcludedSetsKeepOrdinaryForgemagic(t *testing.T) {
+	eng := forgeEngine()
+	for _, tc := range []struct{ id, level int }{{210, 183}, {277, 200}, {460, 200}} {
+		item := *eng.Catalog.ItemByID[cloakID]
+		item.SetID, item.Level = tc.id, tc.level
+		eng.Catalog.ItemByID[item.ID] = &item
+		res := eng.Evaluate(Build{
+			Character: Character{Level: tc.level},
+			Items:     map[string]int{"cloak": item.ID},
+			Mods: map[string]*ItemMods{"cloak": {
+				Lines: map[int]int{game.StatStrength: 80},
+				Draco: &Draco{Rune: DracoEmerald, From: "earth"},
+			}},
+		}, "fr")
+		if res.Valid || len(res.Issues) != 1 || res.Issues[0].Code != ForgeIssueDracoSet ||
+			res.Stats[game.StatStrength] != 80 || res.Stats[game.StatAgility] != 0 || len(res.DracoOptions["cloak"]) != 0 {
+			t.Errorf("set %d level %d: %+v", tc.id, tc.level, res)
+		}
+	}
+}
+
+func TestPrimordialSetSharesTheDofusBonus(t *testing.T) {
+	ds := gametest.Dataset()
+	const setID, ochre, passiveID = 999, 7754, 20123
+	grant := game.SetBonus{EffectID: game.EffectEquipPassive, StatID: -1, Value: passiveID}
+	ap := game.SetBonus{EffectID: gametest.EffectAP, StatID: game.StatAP, Value: 1}
+	two := []game.SetBonus{ap, grant}
+	three := []game.SetBonus{ap, ap, grant}
+	ds.Items = append(ds.Items,
+		game.Item{ID: 901, Slot: game.SlotHat, SetID: setID, Level: 200},
+		game.Item{ID: 902, Slot: game.SlotAmulet, SetID: setID, Level: 200},
+		game.Item{ID: 903, Slot: game.SlotRing, SetID: setID, Level: 200},
+		game.Item{ID: ochre, Slot: game.SlotDofus, Level: 160, Passive: &game.Passive{SpellID: passiveID},
+			Effects: []game.ItemEffect{{Kind: game.EffectStat, StatID: game.StatAP, Min: 1, Max: 1}}},
+	)
+	ds.Sets = append(ds.Sets, game.Set{ID: setID, ItemIDs: []int{901, 902, 903}, Bonuses: [][]game.SetBonus{nil, nil, two, three}})
+	ds.Spells = append(ds.Spells, game.Spell{ID: passiveID, Name: game.Texts{"fr": "Passif de test"}})
+	eng := New(game.NewCatalog(ds))
+	for _, tc := range []struct {
+		worn map[string]int
+		ap   int
+	}{
+		{map[string]int{"hat": 901, "amulet": 902}, 8},
+		{map[string]int{"hat": 901, "dofus1": ochre}, 8},
+		{map[string]int{"hat": 901, "amulet": 902, "dofus1": ochre}, 8},
+		{map[string]int{"hat": 901, "amulet": 902, "ring1": 903, "dofus1": ochre}, 9},
+	} {
+		res := eng.Evaluate(Build{Character: Character{Level: 200}, Items: tc.worn}, "fr")
+		if res.Stats[game.StatAP] != tc.ap || !slices.Equal(res.PassiveSpells, []int{passiveID}) {
+			t.Errorf("%v: %d AP, passives %v", tc.worn, res.Stats[game.StatAP], res.PassiveSpells)
+		}
+	}
+	lines := eng.SetBonusLines(eng.Catalog.SetByID[setID], 2, "fr")
+	if len(lines) != 2 || lines[1].Text != "Passif de test" {
+		t.Errorf("passive is missing from the set's effects: %+v", lines)
 	}
 }

@@ -3,9 +3,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { RotateCcwIcon, XIcon } from "lucide-react"
 import * as React from "react"
 import type {
-  Draco,
-  DracoKey,
-  DracoRune,
   Element,
   Evaluation,
   ForgedLine,
@@ -46,38 +43,6 @@ function naturalLines(item: Item, stats: Map<number, Stat>): NaturalLine[] {
   }
   for (const line of lines.values()) line.cap = Math.max(line.max, line.stat.forgeMax)
   return [...lines.values()]
-}
-
-// The elements a dracorune can convert on this item, and to what.
-function dracoChoices(rune: DracoRune, meta: Meta, natural: Set<number>): { from: Element[]; to: Element[] } {
-  const ids = meta.forge.elementIds
-  const has = (id: number) => id >= 0 && natural.has(id)
-  if (rune.kind === "element" && rune.target) {
-    const target = ids[rune.target]
-    if (has(target.statId) || has(target.damageId)) return { from: [], to: [] }
-    const from = meta.forge.elements.filter(
-      (el) => el !== rune.target && el !== "neutral" && (has(ids[el].statId) || has(ids[el].damageId))
-    )
-    return { from, to: [rune.target] }
-  }
-  if (rune.kind === "resistance") {
-    const from = meta.forge.elements.filter((el) => has(ids[el].resFixedId) || has(ids[el].resPercentId))
-    const to = meta.forge.elements.filter((el) => !has(ids[el].resFixedId) && !has(ids[el].resPercentId))
-    return { from, to }
-  }
-  return { from: [], to: [] }
-}
-
-function dracoUsable(rune: DracoRune, meta: Meta, item: Item, natural: Set<number>): boolean {
-  if (rune.kind === "power") {
-    const ids = meta.forge.elementIds
-    const positive = new Set(
-      item.effects.filter((e) => e.kind === "stat" && e.max > 0 && e.statId !== null).map((e) => e.statId as number)
-    )
-    return meta.forge.elements.some((el) => positive.has(ids[el].statId) || positive.has(ids[el].damageId))
-  }
-  const choices = dracoChoices(rune, meta, natural)
-  return choices.from.length > 0 && choices.to.length > 0
 }
 
 interface Props {
@@ -128,26 +93,21 @@ export function ForgePanel({ meta, item, position, mods, evaluation, onChange }:
   // A weapon whose attack has a Neutral line can be forged to an element.
   const neutralWeapon = item.weapon !== null && item.effects.some((e) => e.kind === "weapon" && e.element === 0)
 
-  const dracoRune = meta.forge.dracoRunes.find((rune) => rune.key === current.draco?.rune)
-  const choices = dracoRune ? dracoChoices(dracoRune, meta, natural) : { from: [], to: [] }
+  const availableDracos = evaluation?.dracoOptions?.[position] ?? []
+  const draco = current.draco
+  const dracoRune = meta.forge.dracoRunes.find((rune) => rune.key === draco?.rune)
+  const choices = availableDracos.filter((choice) => choice.rune === draco?.rune)
+  const sealed = choices.some((choice) =>
+    choice.from === draco?.from && (choice.rune !== "ivoire" || choice.to === draco?.to)
+  )
+  const sources = [...new Set(choices.flatMap((choice) => choice.from ? [choice.from] : []))]
+  const targets = choices.flatMap((choice) => choice.from === draco?.from && choice.to ? [choice.to] : [])
 
   function setLine(line: NaturalLine, value: number) {
     const next = { ...current.lines }
     if (value === line.max) delete next[String(line.stat.id)]
     else next[String(line.stat.id)] = value
     patch({ lines: next })
-  }
-
-  function chooseDraco(key: string) {
-    const rune = meta.forge.dracoRunes.find((r) => r.key === key)
-    if (!rune) return patch({ draco: undefined })
-    const options = dracoChoices(rune, meta, natural)
-    const draco: Draco = { rune: rune.key }
-    if (rune.kind !== "power") {
-      draco.from = options.from[0]
-      draco.to = rune.kind === "resistance" ? options.to.find((el) => el !== draco.from) : rune.target
-    }
-    patch({ draco })
   }
 
   return (
@@ -176,171 +136,189 @@ export function ForgePanel({ meta, item, position, mods, evaluation, onChange }:
         </p>
       )}
 
-      <section className="grid gap-2">
-        <h3 className="section-title">{t("forge.lines")}</h3>
-        <ul className="m-0 grid list-none gap-1.5 p-0">
-          {lines.map((line) => {
-            const value = current.lines?.[String(line.stat.id)] ?? line.max
-            const over = value > line.max
-            return (
-              <li key={line.stat.id} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2">
-                <span className="flex min-w-0 items-center gap-2">
-                  <span className="pip" data-tone={toneOf(line.stat.key)} />
-                  <span className="truncate">{statLabel(line.stat)}</span>
-                  {over && <span className="tag" data-origin="over">{t("forge.origin.over")}</span>}
-                </span>
-                <span className="text-[0.86rem] whitespace-nowrap text-ink-3">
-                  {line.min === line.max ? line.max : `${line.min} – ${line.max}`}
-                  {line.cap > line.max ? ` · ${t("forge.cap", { cap: line.cap })}` : ""}
-                </span>
-                <NumberField
-                  label={`${statLabel(line.stat)}, ${t("filter.value")}`}
-                  value={value}
-                  min={line.min}
-                  max={line.cap}
-                  onChange={(next) => setLine(line, next)}
-                />
-              </li>
-            )
-          })}
-        </ul>
-      </section>
-
-      <section className="grid gap-2">
-        <h3 className="section-title">{t("forge.exos")}</h3>
-        {exos.length > 0 && (
+      <fieldset className="m-0 grid min-w-0 gap-5 border-0 p-0" disabled={sealed} aria-label={t("forge.lines")}>
+        <section className="grid gap-2">
+          <h3 className="section-title">{t("forge.lines")}</h3>
           <ul className="m-0 grid list-none gap-1.5 p-0">
-            {exos.map((exo, index) => {
-              const stat = stats.get(exo.statId)
+            {lines.map((line) => {
+              const value = current.lines?.[String(line.stat.id)] ?? line.max
+              const over = value > line.max
               return (
-                <li key={exo.statId} className="grid grid-cols-[minmax(0,1fr)_auto_2rem] items-center gap-2">
+                <li key={line.stat.id} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2">
                   <span className="flex min-w-0 items-center gap-2">
-                    <span className="pip" data-tone={toneOf(stat?.key)} />
-                    <span className="truncate">{statLabel(stat)}</span>
-                    <span className="tag" data-origin="exo">{t("forge.origin.exo")}</span>
+                    <span className="pip" data-tone={toneOf(line.stat.key)} />
+                    <span className="truncate">{statLabel(line.stat)}</span>
+                    {over && <span className="tag" data-origin="over">{t("forge.origin.over")}</span>}
+                  </span>
+                  <span className="text-[0.86rem] whitespace-nowrap text-ink-3">
+                    {line.min === line.max ? line.max : `${line.min} – ${line.max}`}
+                    {line.cap > line.max ? ` · ${t("forge.cap", { cap: line.cap })}` : ""}
                   </span>
                   <NumberField
-                    label={`${statLabel(stat)}, ${t("filter.value")}`}
-                    value={exo.value}
-                    min={1}
-                    max={stat?.forgeMax ?? 1}
-                    onChange={(value) => patch({ exos: exos.map((e, i) => (i === index ? { ...e, value } : e)) })}
+                    label={`${statLabel(line.stat)}, ${t("filter.value")}`}
+                    value={value}
+                    min={line.stat.forgeMax > 0 ? Math.min(line.min, 0) : line.min}
+                    max={line.cap}
+                    onChange={(next) => setLine(line, next)}
                   />
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    aria-label={`${t("common.remove")}${colon}${statLabel(stat)}`}
-                    onClick={() => patch({ exos: exos.filter((_, i) => i !== index) })}
-                  >
-                    <XIcon aria-hidden="true" />
-                  </button>
                 </li>
               )
             })}
           </ul>
-        )}
-        <div className="flex flex-wrap gap-1.5">
-          {limited.map((statId) => {
-            const stat = stats.get(statId)
-            if (!stat) return null
-            return (
-              <button
-                key={statId}
-                type="button"
-                className="chip"
-                disabled={natural.has(statId) || hasLimitedExo}
-                onClick={() => patch({ exos: [...exos, { statId, value: 1 }] })}
-              >
-                <span className="pip" data-tone={toneOf(stat.key)} />
-                {t("forge.addExo", { stat: stat.label })}
-              </button>
-            )
-          })}
-        </div>
-        <StatSelect
-          meta={meta}
-          label={t("forge.otherExo")}
-          placeholder={t("forge.otherExo")}
-          value={null}
-          forgeable
-          exclude={[...natural, ...exoIds, ...(hasLimitedExo ? limited : [])]}
-          onChange={(statId) => patch({ exos: [...exos, { statId, value: 1 }] })}
-        />
-      </section>
+        </section>
 
-      <section className="grid gap-2">
-        <h3 className="section-title">{t("forge.transcendence")}</h3>
-        <div className="flex items-center gap-1.5">
-          <SearchSelect
-            label={t("forge.transcendence")}
-            groups={runeGroups}
-            value={current.transcendence ? String(current.transcendence) : null}
-            placeholder={t("forge.pickRune")}
-            emptyText={t("forge.noRune")}
-            showLabel={t("forge.showRunes")}
-            onChange={(id) => patch({ transcendence: Number(id) })}
+        <section className="grid gap-2">
+          <h3 className="section-title">{t("forge.exos")}</h3>
+          {exos.length > 0 && (
+            <ul className="m-0 grid list-none gap-1.5 p-0">
+              {exos.map((exo, index) => {
+                const stat = stats.get(exo.statId)
+                return (
+                  <li key={exo.statId} className="grid grid-cols-[minmax(0,1fr)_auto_2rem] items-center gap-2">
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span className="pip" data-tone={toneOf(stat?.key)} />
+                      <span className="truncate">{statLabel(stat)}</span>
+                      <span className="tag" data-origin="exo">{t("forge.origin.exo")}</span>
+                    </span>
+                    <NumberField
+                      label={`${statLabel(stat)}, ${t("filter.value")}`}
+                      value={exo.value}
+                      min={1}
+                      max={stat?.forgeMax ?? 1}
+                      onChange={(value) => patch({ exos: exos.map((e, i) => (i === index ? { ...e, value } : e)) })}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label={`${t("common.remove")}${colon}${statLabel(stat)}`}
+                      onClick={() => patch({ exos: exos.filter((_, i) => i !== index) })}
+                    >
+                      <XIcon aria-hidden="true" />
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+          <div className="flex flex-wrap gap-1.5">
+            {limited.map((statId) => {
+              const stat = stats.get(statId)
+              if (!stat) return null
+              return (
+                <button
+                  key={statId}
+                  type="button"
+                  className="chip"
+                  disabled={natural.has(statId) || hasLimitedExo}
+                  onClick={() => patch({ exos: [...exos, { statId, value: 1 }] })}
+                >
+                  <span className="pip" data-tone={toneOf(stat.key)} />
+                  {t("forge.addExo", { stat: stat.label })}
+                </button>
+              )
+            })}
+          </div>
+          <StatSelect
+            meta={meta}
+            label={t("forge.otherExo")}
+            placeholder={t("forge.otherExo")}
+            value={null}
+            forgeable
+            exclude={[...natural, ...exoIds, ...(hasLimitedExo ? limited : [])]}
+            onChange={(statId) => patch({ exos: [...exos, { statId, value: 1 }] })}
           />
-          {current.transcendence ? (
-            <button
-              type="button"
-              className="icon-btn"
-              aria-label={`${t("common.remove")}${colon}${t("forge.transcendence")}`}
-              onClick={() => patch({ transcendence: undefined })}
-            >
-              <XIcon aria-hidden="true" />
-            </button>
-          ) : null}
-        </div>
-        <p className="m-0 text-[0.86rem] text-ink-2">{t("forge.transcendenceHint")}</p>
-      </section>
+        </section>
+
+        <section className="grid gap-2">
+          <h3 className="section-title">{t("forge.transcendence")}</h3>
+          <div className="flex items-center gap-1.5">
+            <SearchSelect
+              label={t("forge.transcendence")}
+              groups={runeGroups}
+              value={current.transcendence ? String(current.transcendence) : null}
+              placeholder={t("forge.pickRune")}
+              emptyText={t("forge.noRune")}
+              showLabel={t("forge.showRunes")}
+              onChange={(id) => patch({ transcendence: Number(id) })}
+            />
+            {current.transcendence ? (
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label={`${t("common.remove")}${colon}${t("forge.transcendence")}`}
+                onClick={() => patch({ transcendence: undefined })}
+              >
+                <XIcon aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+          <p className="m-0 text-[0.86rem] text-ink-2">{t("forge.transcendenceHint")}</p>
+        </section>
+      </fieldset>
 
       <section className="grid gap-2">
         <h3 className="section-title flex items-center gap-2">
           {t("forge.draco")}
           <span className="tag">{t("forge.dracoVersion")}</span>
         </h3>
-        <div className="flex flex-wrap gap-1.5">
-          {meta.forge.dracoRunes.map((rune) => {
-            const pressed = current.draco?.rune === rune.key
-            return (
-              <button
-                key={rune.key}
-                type="button"
-                className="chip"
-                aria-pressed={pressed}
-                disabled={!pressed && !dracoUsable(rune, meta, item, natural)}
-                title={t(`draco.${rune.key}.effect`)}
-                onClick={() => chooseDraco(pressed ? "" : rune.key)}
-              >
-                {t(`draco.${rune.key}`)}
-              </button>
-            )
-          })}
-        </div>
-        {dracoRune && dracoRune.kind !== "power" && current.draco && (
-          <div className="flex flex-wrap items-center gap-2">
-            <ElementSelect
-              label={t("forge.dracoFrom")}
-              value={current.draco.from}
-              options={choices.from}
-              onChange={(from) => patch({ draco: { ...current.draco!, from } })}
-            />
-            <span className="text-ink-3">→</span>
-            {dracoRune.kind === "resistance" ? (
-              <ElementSelect
-                label={t("forge.dracoTo")}
-                value={current.draco.to}
-                options={choices.to.filter((el) => el !== current.draco?.from)}
-                onChange={(to) => patch({ draco: { ...current.draco!, to } })}
-              />
-            ) : (
-              <strong>{t(`element.${dracoRune.target!}`)}</strong>
+        {item.dracoBlocked ? (
+          <p className="m-0 text-ink-2">{t("forge.dracoBlocked")}</p>
+        ) : (
+          <>
+            <div className="flex flex-wrap gap-1.5">
+              {meta.forge.dracoRunes.map((rune) => {
+                const option = availableDracos.find((choice) => choice.rune === rune.key)
+                const pressed = draco?.rune === rune.key
+                return (
+                  <button
+                    key={rune.key}
+                    type="button"
+                    className="chip"
+                    aria-pressed={pressed}
+                    disabled={!pressed && !option}
+                    title={t(`draco.${rune.key}.effect`)}
+                    onClick={() => patch({ draco: pressed ? undefined : option })}
+                  >
+                    {t(`draco.${rune.key}`)}
+                  </button>
+                )
+              })}
+            </div>
+            {dracoRune && dracoRune.kind !== "power" && draco && sources.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <ElementSelect
+                  label={t("forge.dracoFrom")}
+                  value={draco.from}
+                  options={sources}
+                  onChange={(from) => patch({
+                    draco: choices.find((choice) => choice.from === from && choice.to === draco.to) ??
+                      choices.find((choice) => choice.from === from),
+                  })}
+                />
+                <span className="text-ink-3">→</span>
+                {dracoRune.kind === "resistance" ? (
+                  <ElementSelect
+                    label={t("forge.dracoTo")}
+                    value={draco.to}
+                    options={targets}
+                    onChange={(to) => patch({ draco: { ...draco, to } })}
+                  />
+                ) : (
+                  <strong>{t(`element.${dracoRune.target!}`)}</strong>
+                )}
+              </div>
             )}
-          </div>
+            <p className="m-0 text-[0.86rem] text-ink-2">
+              {dracoRune ? t(`draco.${dracoRune.key}.effect`) : t("forge.dracoHint")}
+            </p>
+            {sealed && <p className="m-0 text-[0.86rem] text-ink-2">{t("forge.dracoSealed")}</p>}
+          </>
         )}
-        <p className="m-0 text-[0.86rem] text-ink-2">
-          {dracoRune ? t(`draco.${dracoRune.key as DracoKey}.effect`) : t("forge.dracoHint")}
-        </p>
+        {draco && (
+          <Button className="justify-self-start" onClick={() => patch({ draco: undefined })}>
+            {t("forge.removeDraco")}
+          </Button>
+        )}
       </section>
 
       {neutralWeapon && (

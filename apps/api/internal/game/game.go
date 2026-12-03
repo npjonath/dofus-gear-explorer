@@ -267,6 +267,16 @@ type SetBonus struct {
 	Value    int
 }
 
+const EffectEquipPassive = 1175
+
+// Set bonuses use a negative stat ID for a spell grant; Value holds its spell ID.
+func (b SetBonus) PassiveSpell() int {
+	if b.EffectID == EffectEquipPassive && b.StatID < 0 {
+		return b.Value
+	}
+	return 0
+}
+
 // Set is an item set. Bonuses[n] is the bonus granted with n items worn.
 type Set struct {
 	ID      int
@@ -274,6 +284,25 @@ type Set struct {
 	Name    Texts
 	ItemIDs []int
 	Bonuses [][]SetBonus
+}
+
+func (s *Set) BonusAt(count int) []SetBonus {
+	if count < 0 || len(s.Bonuses) == 0 {
+		return nil
+	}
+	return s.Bonuses[min(count, len(s.Bonuses)-1)]
+}
+
+type PrimordialSetBonus struct {
+	DofusID int
+	overlap [][]StatValue
+}
+
+func (b PrimordialSetBonus) OverlapAt(count int) []StatValue {
+	if count < 0 || len(b.overlap) == 0 {
+		return nil
+	}
+	return b.overlap[min(count, len(b.overlap)-1)]
 }
 
 // Dataset is everything imported from one game data release.
@@ -326,6 +355,9 @@ type Catalog struct {
 	SetVectors map[int][][]StatValue
 	// SetOrdinal gives each set a dense index, for per-set counters.
 	SetOrdinal map[int]int
+	// Sets granting the same effect as a primordial Dofus share its stats.
+	PrimordialBySet       map[int]PrimordialSetBonus
+	PrimordialSetsByDofus map[int][]int
 	// ItemsBySlot lists items per slot kind, sorted by level then id.
 	ItemsBySlot map[Slot][]*Item
 }
@@ -333,22 +365,24 @@ type Catalog struct {
 // NewCatalog indexes a dataset.
 func NewCatalog(ds *Dataset) *Catalog {
 	c := &Catalog{
-		Dataset:       ds,
-		ItemByID:      make(map[int]*Item, len(ds.Items)),
-		SetByID:       make(map[int]*Set, len(ds.Sets)),
-		TypeByID:      make(map[int]*ItemType, len(ds.Types)),
-		StatByID:      make(map[int]*Stat, len(ds.Stats)),
-		EffectByID:    make(map[int]*EffectDef, len(ds.Effects)),
-		RuneByID:      make(map[int]*Rune, len(ds.Runes)),
-		BreedByID:     make(map[int]*Breed, len(ds.Breeds)),
-		SpellByID:     make(map[int]*Spell, len(ds.Spells)),
-		SpellsByBreed: map[int][]*Spell{},
-		StartSpells:   map[int][]*Spell{},
-		StatIndex:     make(map[int]int32, len(ds.Stats)),
-		ItemVector:    make(map[int][]StatValue, len(ds.Items)),
-		SetVectors:    make(map[int][][]StatValue, len(ds.Sets)),
-		SetOrdinal:    make(map[int]int, len(ds.Sets)),
-		ItemsBySlot:   make(map[Slot][]*Item),
+		Dataset:               ds,
+		ItemByID:              make(map[int]*Item, len(ds.Items)),
+		SetByID:               make(map[int]*Set, len(ds.Sets)),
+		TypeByID:              make(map[int]*ItemType, len(ds.Types)),
+		StatByID:              make(map[int]*Stat, len(ds.Stats)),
+		EffectByID:            make(map[int]*EffectDef, len(ds.Effects)),
+		RuneByID:              make(map[int]*Rune, len(ds.Runes)),
+		BreedByID:             make(map[int]*Breed, len(ds.Breeds)),
+		SpellByID:             make(map[int]*Spell, len(ds.Spells)),
+		SpellsByBreed:         map[int][]*Spell{},
+		StartSpells:           map[int][]*Spell{},
+		StatIndex:             make(map[int]int32, len(ds.Stats)),
+		ItemVector:            make(map[int][]StatValue, len(ds.Items)),
+		SetVectors:            make(map[int][][]StatValue, len(ds.Sets)),
+		SetOrdinal:            make(map[int]int, len(ds.Sets)),
+		PrimordialBySet:       make(map[int]PrimordialSetBonus),
+		PrimordialSetsByDofus: make(map[int][]int),
+		ItemsBySlot:           make(map[Slot][]*Item),
 	}
 	for i := range ds.Stats {
 		s := &ds.Stats[i]
@@ -416,7 +450,46 @@ func NewCatalog(ds *Dataset) *Catalog {
 		}
 		c.SetVectors[s.ID] = vectors
 	}
+	c.indexPrimordialSets()
 	return c
+}
+
+func (c *Catalog) indexPrimordialSets() {
+	dofusBySpell := map[int]int{}
+	for _, id := range []int{694, 737, 739, 7114, 7115, 7754} {
+		if item := c.ItemByID[id]; item != nil && item.Passive != nil && item.Passive.SpellID != 0 {
+			dofusBySpell[item.Passive.SpellID] = id
+		}
+	}
+	for _, set := range c.Sets {
+		var shared PrimordialSetBonus
+		for count, bonuses := range set.Bonuses {
+			for _, bonus := range bonuses {
+				id := dofusBySpell[bonus.PassiveSpell()]
+				if id == 0 {
+					continue
+				}
+				if shared.DofusID == 0 {
+					shared = PrimordialSetBonus{DofusID: id, overlap: make([][]StatValue, len(set.Bonuses))}
+				}
+				if shared.DofusID != id {
+					continue
+				}
+				for _, b := range c.SetBonusVector(set.ID, count) {
+					for _, v := range c.ItemVector[id] {
+						if b.Index == v.Index && b.Value > 0 && v.Value > 0 {
+							shared.overlap[count] = append(shared.overlap[count], StatValue{Index: b.Index, Value: min(b.Value, v.Value)})
+						}
+					}
+				}
+				break
+			}
+		}
+		if shared.DofusID != 0 {
+			c.PrimordialBySet[set.ID] = shared
+			c.PrimordialSetsByDofus[shared.DofusID] = append(c.PrimordialSetsByDofus[shared.DofusID], set.ID)
+		}
+	}
 }
 
 func (c *Catalog) sparse(fill func(add func(statID, value int))) []StatValue {

@@ -184,18 +184,15 @@ The app does not simulate forging: there are no success odds and no leftover wei
 | Shared weight | The overs and exos of an item share 101 of weight (`forge_weight` when they pass it). An over counts for what it adds above the best roll, an exo for its whole line: an MP exo (90) leaves room for 11 Force or 55 Vitalité of over, an AP exo (100) for 1 of weight. |
 | Heavy lines | When a rune leaves a line in over, the game counts that whole line plus the overs and exos already on the others, within 101. The engine does not know the order of the runes, so it accepts a result when one order passes: overs from the heaviest natural line to the lightest, then exos. Two overs on lines that are already near 101 fail in any order. |
 | Malus | A negative line can be forged away, up to 0 and no further. That is an over. A rune weighs half on a negative line, and its full weight for the last point, from -1 to 0: raising -5 Critique to -1 weighs 20 (4 × 10 / 2) and to 0 weighs 30, which leaves no room for an MP exo. Taking a malus off a PA, PM or PO line counts as that exo for the character. |
-| Transcendence rune | One per item, on an item with no over and no exo. The weight of the line it lands on plus the rune's density must stay within 101: 20 Dommages Eau weigh 100, so no Do Eau rune fits. Judged on the lines as they stand, dracorune included. |
-| Dracorune (update 3.8) | One per item, also on an over, exo or transcended item. |
+| Transcendence rune | One per item, on an item with no over and no exo. The actual line and rune density must weigh at most 101. Apply it before a Dracorune. |
+| Dracorune (update 3.8) | One per eligible item, after any over, exo or transcendence. Normal forgemagic is sealed. A weapon can still change its neutral attack element. |
 
-Dracorunes follow the 3.8 devblog, since the update is not in the game data yet:
+- **Turquoise, Emerald, Crimson and Ochre** turn one elemental characteristic and its damage into Chance/Water, Agility/Air, Intelligence/Fire or Strength/Earth. **Ivory** converts the fixed and percentage resistances of one element together. A nonzero destination line blocks conversion, including a malus or a line added through forgemagic. A roll of zero frees that destination.
+- **Ebony** converts positive elemental stats and damage into Power and generic Damage. Each uses 70% of its own highest value. Negative lines are kept.
+- **Boréale, Nocturlabe and Volkorne** are ineligible at every level. Their pieces can receive ordinary forgemagie.
+- Primordial set passives are imported with their set bonuses. When a set grants the same passive as a primordial Dofus, the evaluator and solver count the corresponding stats once and retain the extra AP from the three-piece tier. The simulator activates the shared passive once.
 
-- **Turquoise, Emerald, Crimson, Ochre** turn one elemental characteristic and its damage into Chance/Water, Agility/Air, Intelligence/Fire or Strength/Earth. The element obtained must not already be on the item.
-- **Ivory** moves the fixed and % resistances of one element to another the item does not have.
-- **Ebony** merges positive elemental characteristics and damage into one Power line and one Damage line, at 70% of the highest value. Negative lines stay.
-
-Assumptions to check when 3.8 ships: the devblog only names Emerald as Agility, so the other three follow the element of their primordial Dofus; the Ebony rune is taken to include Neutral damage and to round down; and the rune's Power and Damage are added to lines the item already has.
-
-Not modelled: the 3.8 set bonus that grants a primordial Dofus's effect. Whether a dracorune may still be applied after a transcendence rune is not known yet; the engine checks the rune against the converted lines either way.
+The sources available before the 3.8 data release leave the Ebony treatment of Neutral damage, fractional values and existing Power or generic Damage lines to be checked. The preview includes Neutral, rounds down and adds the converted value to existing lines. [Ankama devblog](https://www.dofus.com/fr/mmorpg/actualites/devblog/billets/1772495-maj-3-8-equipements-dracorunes)
 
 ## Damage
 

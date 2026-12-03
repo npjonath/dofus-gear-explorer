@@ -385,20 +385,21 @@ type setRefDTO struct {
 }
 
 type itemDTO struct {
-	ID          int              `json:"id"`
-	Name        string           `json:"name"`
-	Level       int              `json:"level"`
-	TypeID      int              `json:"typeId"`
-	TypeName    string           `json:"typeName"`
-	Slot        string           `json:"slot"`
-	Image       string           `json:"image"`
-	Set         *setRefDTO       `json:"set"`
-	Effects     []effectDTO      `json:"effects"`
-	Condition   string           `json:"condition"`
-	Weapon      *game.WeaponInfo `json:"weapon"`
-	Passive     *passiveDTO      `json:"passive"`
-	Forgeable   bool             `json:"forgeable"`
-	Description string           `json:"description,omitempty"`
+	ID           int              `json:"id"`
+	Name         string           `json:"name"`
+	Level        int              `json:"level"`
+	TypeID       int              `json:"typeId"`
+	TypeName     string           `json:"typeName"`
+	Slot         string           `json:"slot"`
+	Image        string           `json:"image"`
+	Set          *setRefDTO       `json:"set"`
+	Effects      []effectDTO      `json:"effects"`
+	Condition    string           `json:"condition"`
+	Weapon       *game.WeaponInfo `json:"weapon"`
+	Passive      *passiveDTO      `json:"passive"`
+	Forgeable    bool             `json:"forgeable"`
+	DracoBlocked bool             `json:"dracoBlocked,omitempty"`
+	Description  string           `json:"description,omitempty"`
 }
 
 type passiveDTO struct {
@@ -416,8 +417,9 @@ func toItemDTO(eng *engine.Engine, it *game.Item, lang string, withDescription b
 		ID: it.ID, Name: it.Name.Get(lang), Level: it.Level, TypeID: it.TypeID,
 		Slot: string(it.Slot), Image: "/images/items/" + strconv.Itoa(it.IconID) + ".png" + iconQuery,
 		Effects: make([]effectDTO, 0, len(it.Effects)), Weapon: it.Weapon,
-		Condition: eng.Criteria(it.ID).Text(cat, lang),
-		Forgeable: engine.ForgeableSlots[it.Slot],
+		Condition:    eng.Criteria(it.ID).Text(cat, lang),
+		Forgeable:    engine.ForgeableSlots[it.Slot],
+		DracoBlocked: engine.ForgeableSlots[it.Slot] && !engine.CanTakeDraco(it),
 	}
 	if it.Passive != nil {
 		dto.Passive = &passiveDTO{Name: it.Passive.Name.Get(lang), Description: it.Passive.Description.Get(lang)}
