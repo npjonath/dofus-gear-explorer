@@ -34,7 +34,7 @@
   },
   "devDependencies": {
     "concurrently": "^10.0.7",
-    "oxlint": "1.90.0",
+    "oxlint": "1.95.0",
     "typescript": "^7.0.2"
   }
 }
